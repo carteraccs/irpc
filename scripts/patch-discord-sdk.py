@@ -18,7 +18,6 @@ replace("private let presenceUpdateInterval: TimeInterval = 15", """private let 
 	private let minimumSendInterval: TimeInterval = 4
 	private let refreshInterval: TimeInterval = 30""")
 
-replace("Discord_Activity_SetType(&activity, Discord_ActivityTypes_Playing)", "Discord_Activity_SetType(&activity, Discord_ActivityTypes_Listening)")
 start = source.index("\t\t// Check cache first")
 end = source.index("\n\t\t// Add assets to activity", start)
 source = source[:start] + """		// Use the artwork already resolved by the application; never wait on a catalog request.
