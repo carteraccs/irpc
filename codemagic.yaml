@@ -10,13 +10,19 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          xcodebuild -project iRPC.xcodeproj -scheme iRPC -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          PACKAGE_DIR="$CM_BUILD_DIR/build/SourcePackages"
+          xcodebuild -resolvePackageDependencies -project iRPC.xcodeproj -scheme iRPC -clonedSourcePackagesDirPath "$PACKAGE_DIR"
+          SDK_SOURCE="$(find "$PACKAGE_DIR/checkouts" -path '*/Sources/DiscordSocialKit/DiscordSocialKit.swift' -print -quit)"
+          test -n "$SDK_SOURCE"
+          python3 scripts/patch-discord-sdk.py "$SDK_SOURCE"
+          xcodebuild -clonedSourcePackagesDirPath "$PACKAGE_DIR" -disableAutomaticPackageResolution -skipPackageUpdates -project iRPC.xcodeproj -scheme iRPC -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
       - name: Package unsigned IPA
         script: |
           set -euo pipefail
           mkdir -p "$CM_BUILD_DIR/build/ipa/Payload"
           cp -R "$CM_BUILD_DIR/build/DerivedData/Build/Products/Release-iphoneos/iRPC.app" "$CM_BUILD_DIR/build/ipa/Payload/"
           cd "$CM_BUILD_DIR/build/ipa"
+          chmod -R u+rwX Payload
           zip -qry iRPC.ipa Payload
     artifacts:
       - build/ipa/iRPC.ipa
