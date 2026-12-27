@@ -5,6 +5,7 @@ on:
     branches: [dev]
     paths:
       - '.github/workflows/build-ipa.yml'
+      - 'scripts/**'
       - 'iRPC/**'
       - 'iRPC.xcodeproj/**'
 permissions:
@@ -18,11 +19,17 @@ jobs:
       - name: Build iOS device app
         run: |
           xcodebuild -version
-          xcodebuild -project iRPC.xcodeproj -scheme iRPC -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/irpc-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          PACKAGE_DIR="$RUNNER_TEMP/irpc-packages"
+          xcodebuild -resolvePackageDependencies -project iRPC.xcodeproj -scheme iRPC -clonedSourcePackagesDirPath "$PACKAGE_DIR"
+          SDK_SOURCE="$(find "$PACKAGE_DIR/checkouts" -path '*/Sources/DiscordSocialKit/DiscordSocialKit.swift' -print -quit)"
+          test -n "$SDK_SOURCE"
+          python3 scripts/patch-discord-sdk.py "$SDK_SOURCE"
+          xcodebuild -clonedSourcePackagesDirPath "$PACKAGE_DIR" -disableAutomaticPackageResolution -skipPackageUpdates -project iRPC.xcodeproj -scheme iRPC -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/irpc-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
       - name: Package unsigned IPA
         run: |
           mkdir -p Payload
           cp -R "$RUNNER_TEMP/irpc-build/Build/Products/Release-iphoneos/iRPC.app" Payload/
+          chmod -R u+rwX Payload
           zip -qry iRPC.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
