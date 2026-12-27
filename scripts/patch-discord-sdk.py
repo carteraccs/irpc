@@ -2,6 +2,7 @@
 """Apply a small, deterministic patch to the pinned DiscordSocialKit checkout."""
 from pathlib import Path
 import sys
+import stat
 
 path = Path(sys.argv[1])
 source = path.read_text()
@@ -86,4 +87,5 @@ source = source[:start] + """		publishIfNeeded()
 		}
 	}
 """ + source[end:]
+path.chmod(path.stat().st_mode | stat.S_IWUSR)
 path.write_text(source)
