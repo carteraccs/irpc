@@ -15,6 +15,9 @@ import MusadoraKit
 
 struct ContentView: View {
     @State private var nowPlaying = NowPlayingData(id: "", title: "Loading...", artist: "")
+    @State private var artworkLookupTask: Task<Void, Never>?
+    @State private var artworkLookupKey = ""
+    @State private var resolvedArtworkURL: URL?
     @State private var lastPlayed: Song?
     @State private var isShowingLastPlayed = false
     @State private var isAuthorized = false
@@ -226,6 +229,13 @@ struct ContentView: View {
                 await updateNowPlaying(forceRefresh: true)
             }
             isLoading = false
+        }
+        .onReceive(SystemMusicPlayer.shared.queue.objectWillChange) { _ in
+            guard isAuthorized else { return }
+            Task { @MainActor in
+                await Task.yield()
+                await updatePlaybackTime()
+            }
         }
         .onReceive(timer) { _ in
             guard isAuthorized else { return }
@@ -481,21 +491,30 @@ struct ContentView: View {
         }
     }
 
+    @MainActor
     private func currentPlaybackWithArtwork() async throws -> NowPlayingData {
         let playback = try await manager.getCurrentPlayback()
-        guard playback.artworkURL == nil,
-              !playback.title.isEmpty, !playback.artist.isEmpty else { return playback }
-        guard let url = await ArtworkLookup.shared.url(title: playback.title, artist: playback.artist) else {
-            return playback
+        let key = playback.id + "|" + playback.title + "|" + playback.artist
+        if artworkLookupKey != key {
+            artworkLookupTask?.cancel()
+            artworkLookupKey = key
+            resolvedArtworkURL = nil
+            artworkLookupTask = nil
         }
-        // Do not publish metadata for a track that changed during the lookup.
-        let latest = try await manager.getCurrentPlayback()
-        guard latest.id == playback.id, latest.title == playback.title,
-              latest.artist == playback.artist else { return latest }
+        if let native = playback.artworkURL {
+            resolvedArtworkURL = native
+        } else if artworkLookupTask == nil && resolvedArtworkURL == nil &&
+                    !playback.title.isEmpty && !playback.artist.isEmpty {
+            artworkLookupTask = Task { @MainActor in
+                let url = await ArtworkLookup.shared.url(title: playback.title, artist: playback.artist)
+                guard !Task.isCancelled, artworkLookupKey == key else { return }
+                resolvedArtworkURL = url
+            }
+        }
         return NowPlayingData(
-            id: latest.id, title: latest.title, artist: latest.artist,
-            album: latest.album, artworkURL: latest.artworkURL ?? url,
-            playbackTime: latest.playbackTime, duration: latest.duration
+            id: playback.id, title: playback.title, artist: playback.artist,
+            album: playback.album, artworkURL: playback.artworkURL ?? resolvedArtworkURL,
+            playbackTime: playback.playbackTime, duration: playback.duration
         )
     }
 
@@ -511,6 +530,7 @@ struct ContentView: View {
     }
 
     private func updatePlaybackTime() async {
+        guard manager.isPlaying else { return }
         do {
             let current = try await currentPlaybackWithArtwork()
             await MainActor.run {
@@ -533,6 +553,7 @@ struct ContentView: View {
 
             let current = try await currentPlaybackWithArtwork()
             await MainActor.run {
+                guard userEnabledRPC && discord.isReady && manager.isPlaying else { return }
                 print("🎮 Updating Discord with: \(current.title)")
                 updateDiscordDirectly(with: current)
             }
