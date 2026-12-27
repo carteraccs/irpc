@@ -450,7 +450,7 @@ struct ContentView: View {
         
         // Music is actively playing, get current playback
         do {
-            let newPlayback = try await manager.getCurrentPlayback()
+            let newPlayback = try await currentPlaybackWithArtwork()
             await MainActor.run {
                 isShowingLastPlayed = false
                 nowPlaying = newPlayback
@@ -481,6 +481,24 @@ struct ContentView: View {
         }
     }
 
+    private func currentPlaybackWithArtwork() async throws -> NowPlayingData {
+        let playback = try await manager.getCurrentPlayback()
+        guard playback.artworkURL == nil,
+              !playback.title.isEmpty, !playback.artist.isEmpty else { return playback }
+        guard let url = await ArtworkLookup.shared.url(title: playback.title, artist: playback.artist) else {
+            return playback
+        }
+        // Do not publish metadata for a track that changed during the lookup.
+        let latest = try await manager.getCurrentPlayback()
+        guard latest.id == playback.id, latest.title == playback.title,
+              latest.artist == playback.artist else { return latest }
+        return NowPlayingData(
+            id: latest.id, title: latest.title, artist: latest.artist,
+            album: latest.album, artworkURL: latest.artworkURL ?? url,
+            playbackTime: latest.playbackTime, duration: latest.duration
+        )
+    }
+
     private func updateDiscordDirectly(with playback: NowPlayingData) {
         discord.updateCurrentPlayback(
             id: playback.id,
@@ -494,7 +512,7 @@ struct ContentView: View {
 
     private func updatePlaybackTime() async {
         do {
-            let current = try await manager.getCurrentPlayback()
+            let current = try await currentPlaybackWithArtwork()
             await MainActor.run {
                 nowPlaying = current
 
@@ -513,7 +531,7 @@ struct ContentView: View {
                 return
             }
 
-            let current = try await manager.getCurrentPlayback()
+            let current = try await currentPlaybackWithArtwork()
             await MainActor.run {
                 print("🎮 Updating Discord with: \(current.title)")
                 updateDiscordDirectly(with: current)
