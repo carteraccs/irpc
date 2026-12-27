@@ -1,0 +1,31 @@
+name: Build iRPC IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/build-ipa.yml'
+      - 'iRPC/**'
+      - 'iRPC.xcodeproj/**'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build iOS device app
+        run: |
+          xcodebuild -version
+          xcodebuild -project iRPC.xcodeproj -scheme iRPC -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/irpc-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R "$RUNNER_TEMP/irpc-build/Build/Products/Release-iphoneos/iRPC.app" Payload/
+          zip -qry iRPC.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iRPC-unsigned
+          path: iRPC.ipa
+          if-no-files-found: error
