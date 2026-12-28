@@ -89,10 +89,10 @@ final class Diagnostics: ObservableObject {
         if succeeded { log(.debug, "Artwork request completed") }
         else { failures += 1; log(.warning, "Artwork request failed (HTTP \(status ?? 0))") }
     }
-    func capture(title: String, artist: String, duration: Double, position: Double, hasArtwork: Bool, activityType: String = "Playing") {
+    func capture(title: String, artist: String, duration: Double, position: Double, hasArtwork: Bool, activityType: String = "Playing", paused: Bool = false, headerSong: Bool = false, timestamps: Bool = true, musicLogo: Bool = true, appleButton: Bool = false, irpcButton: Bool = false) {
         let safeDuration = duration.isFinite ? max(0, duration) : 0
         let safePosition = position.isFinite ? max(0, position) : 0
-        let object: [String: Any] = ["type": activityType, "name": "Apple Music", "details": "[redacted]", "state": "[redacted]", "duration_seconds": safeDuration, "position_seconds": safePosition, "artwork": hasArtwork ? "[URL redacted]" : "none"]
+        let object: [String: Any] = ["type": activityType, "name": headerSong ? "[song title redacted]" : "[artist redacted]", "details": "[song title redacted]", "state": paused ? "Paused · [artist redacted]" : "[artist redacted]", "duration_seconds": safeDuration, "position_seconds": safePosition, "timestamps_enabled": timestamps && !paused, "artwork": hasArtwork ? "[URL redacted]" : "none", "logo": musicLogo ? "apple_music asset" : "none", "apple_button": appleButton, "irpc_button": irpcButton]
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), let text = String(data: data, encoding: .utf8) { payload = text }
     }
     func clear() { entries.removeAll(); failures = 0; retries = 0 }

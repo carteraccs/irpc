@@ -18,8 +18,6 @@ struct ContentView: View {
     @State private var artworkLookupTask: Task<Void, Never>?
     @State private var artworkLookupKey = ""
     @State private var artworkRetryAt: Date?
-    @State private var artistArtworkKey = ""
-    @State private var artistArtworkTask: Task<Void, Never>?
     @State private var resolvedArtworkURL: URL?
     @State private var lastPlayed: Song?
     @State private var isShowingLastPlayed = false
@@ -41,6 +39,30 @@ struct ContentView: View {
     @State private var connectionCheckTimer: AnyCancellable?
     @State private var forceConnectionRefresh = UUID()
     @State private var playbackRevision = 0
+    @AppStorage(PresencePreferenceKeys.headerSong) private var headerSong = false
+    @AppStorage(PresencePreferenceKeys.albumArtwork) private var showAlbumArtwork = true
+    @AppStorage(PresencePreferenceKeys.musicLogo) private var showMusicLogo = true
+    @AppStorage(PresencePreferenceKeys.timestamps) private var showTimestamps = true
+    @AppStorage(PresencePreferenceKeys.paused) private var showPausedPresence = true
+    @AppStorage(PresencePreferenceKeys.appleButton) private var showAppleButton = true
+    @AppStorage(PresencePreferenceKeys.irpcButton) private var showIRPCButton = true
+
+    private var presencePreferences: PresencePreferences {
+        PresencePreferences(headerSong: headerSong, albumArtwork: showAlbumArtwork,
+            musicLogo: showMusicLogo, timestamps: showTimestamps, showPaused: showPausedPresence,
+            appleButton: showAppleButton, irpcButton: showIRPCButton)
+    }
+
+    private func songURL(for playback: NowPlayingData) -> URL? {
+        guard let item = SystemMusicPlayer.shared.queue.currentEntry?.item else { return nil }
+        if case .song(let song) = item, song.id.rawValue == playback.id,
+           let url = song.url, url.scheme?.lowercased() == "https", url.host?.lowercased() == "music.apple.com",
+           url.user == nil, url.password == nil, url.fragment == nil, url.absoluteString.utf8.count <= 512,
+           url.pathComponents.contains(where: { $0 == "album" || $0 == "song" }) {
+            return url
+        }
+        return nil
+    }
 
     // Direct state tracking to force UI updates
     @State private var isDiscordAuthenticated = false
@@ -177,10 +199,10 @@ struct ContentView: View {
                             isAuthenticating: $isAuthenticating,
                             nowPlaying: nowPlaying,
                             isPlaying: manager.isPlaying,
+                            isPaused: SystemMusicPlayer.shared.state.playbackStatus == .paused,
+                            songURL: songURL(for: nowPlaying),
                             refreshPresence: {
-                                if manager.isPlaying {
-                                    Task { await updateDiscordWithCurrentSong(); discord.requestPresenceRefresh() }
-                                } else { discord.clearPlayback() }
+                                Task { await updateNowPlaying(); discord.requestPresenceRefresh() }
                             }
                         )
                     } label: {
@@ -193,24 +215,8 @@ struct ContentView: View {
             playbackRevision += 1
             Diagnostics.shared.log(.info, newValue ? "Playback started" : "Playback stopped")
             print("🎵 Music playing state changed: \(newValue)")
-            DispatchQueue.main.async {
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    showRPCToggle = shouldShowRPCToggle
-                }
-
-                if newValue {
-                    print("▶️ Music started playing - updating UI and Discord")
-                    if userEnabledRPC && discord.isAuthenticated && discord.isReady {
-                        Task { await updateDiscordWithCurrentSong() }
-                    }
-                } else {
-                    print("⏸️ Music stopped playing")
-                    if userEnabledRPC && discord.isAuthenticated {
-                        print("🛑 Clearing Discord presence")
-                        discord.clearPlayback()
-                    }
-                }
-            }
+            if !newValue && userEnabledRPC && discord.isAuthenticated { discord.clearPlayback() }
+            handleMusicPlaybackStateChange()
         }
         .onReceive(NotificationCenter.default.publisher(for: SystemMusicPlayer.playbackStateDidChangeNotification)) { _ in
             print("🎵📣 System Music Player state changed!")
@@ -249,13 +255,27 @@ struct ContentView: View {
             playbackRevision += 1
             Task { @MainActor in
                 await Task.yield()
-                await updatePlaybackTime()
+                if manager.isPlaying { await updatePlaybackTime() }
+                else { await updateNowPlaying() }
             }
+        }
+        .onReceive(SystemMusicPlayer.shared.state.objectWillChange) { _ in
+            playbackRevision += 1
+            Task { @MainActor in
+                await Task.yield()
+                handleMusicPlaybackStateChange()
+            }
+        }
+        .onChange(of: presencePreferences) { _, _ in
+            if userEnabledRPC { Task { await updateNowPlaying() } }
         }
         .onReceive(timer) { _ in
             guard isAuthorized && scenePhase == .active else { return }
             Task {
-                await updatePlaybackTime()
+                if manager.isPlaying { await updatePlaybackTime() }
+                else if userEnabledRPC && showPausedPresence && SystemMusicPlayer.shared.state.playbackStatus == .paused {
+                    await updateNowPlaying()
+                }
             }
         }
         .onAppear {
@@ -282,10 +302,6 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("IRPCArtworkCacheCleared"))) { _ in
             artworkLookupTask?.cancel()
-            artistArtworkTask?.cancel()
-            artistArtworkTask = nil
-            artistArtworkKey = ""
-            discord.setArtistArtworkURL(nil)
             artworkLookupTask = nil
             artworkLookupKey = ""
             artworkRetryAt = nil
@@ -298,9 +314,7 @@ struct ContentView: View {
         }
         .onChange(of: discord.isReady) { _, ready in
             if ready { isAuthenticating = false }
-            if ready && userEnabledRPC && manager.isPlaying {
-                Task { await updateDiscordWithCurrentSong() }
-            }
+            if ready && userEnabledRPC { Task { await updateNowPlaying() } }
         }
     }
     
@@ -357,16 +371,10 @@ struct ContentView: View {
                 self.toggleRefreshTrigger = UUID()
             }
 
-            if isCurrentlyPlaying {
-                if self.userEnabledRPC && self.discord.isAuthenticated && self.discord.isReady {
-                    Task { await self.updateDiscordWithCurrentSong() }
-                }
-            } else {
-                if self.userEnabledRPC && self.discord.isAuthenticated {
-                    self.discord.clearPlayback()
-                }
+            let status = SystemMusicPlayer.shared.state.playbackStatus
+            if status != .playing && status != .paused && self.userEnabledRPC && self.discord.isAuthenticated {
+                self.discord.clearPlayback()
             }
-
             Task { await self.updateNowPlaying() }
         }
     }
@@ -428,6 +436,26 @@ struct ContentView: View {
         }
         
         let revision = playbackRevision
+        // MusicKit retains the current queue item while paused. Do not query
+        // history or leave a running Discord timer for that state.
+        if !manager.isPlaying && SystemMusicPlayer.shared.state.playbackStatus == .paused {
+            do {
+                let paused = try await currentPlaybackWithArtwork()
+                guard revision == playbackRevision && !manager.isPlaying &&
+                        SystemMusicPlayer.shared.state.playbackStatus == .paused else { return }
+                isShowingLastPlayed = false
+                nowPlaying = paused
+                if userEnabledRPC && discord.isAuthenticated && discord.isReady {
+                    if showPausedPresence { updateDiscordDirectly(with: paused, paused: true) }
+                    else { discord.clearPlayback() }
+                }
+            } catch {
+                guard revision == playbackRevision && !manager.isPlaying &&
+                        SystemMusicPlayer.shared.state.playbackStatus == .paused else { return }
+                if userEnabledRPC && discord.isAuthenticated { discord.clearPlayback() }
+            }
+            return
+        }
         // Check if music is playing first
         if !manager.isPlaying {
             // Not playing, so attempt to show the last played song
@@ -505,20 +533,6 @@ struct ContentView: View {
     private func currentPlaybackWithArtwork() async throws -> NowPlayingData {
         let playback = try await manager.getCurrentPlayback()
         let key = playback.id + "|" + playback.title + "|" + playback.artist
-        if artistArtworkKey != playback.artist {
-            artistArtworkTask?.cancel()
-            artistArtworkKey = playback.artist
-            discord.setArtistArtworkURL(nil)
-            let artist = playback.artist
-            if !artist.isEmpty {
-                artistArtworkTask = Task { @MainActor in
-                    let url = await ArtworkLookup.shared.validatedArtistURL(name: artist)
-                    guard !Task.isCancelled, artistArtworkKey == artist else { return }
-                    discord.setArtistArtworkURL(url)
-                    if manager.isPlaying { await updatePlaybackTime() }
-                }
-            }
-        }
         if artworkLookupKey != key {
             artworkLookupTask?.cancel()
             artworkLookupKey = key
@@ -526,10 +540,17 @@ struct ContentView: View {
             artworkLookupTask = nil
             artworkRetryAt = nil
         }
-        if artworkLookupTask == nil && resolvedArtworkURL == nil && (artworkRetryAt == nil || artworkRetryAt! <= Date()) &&
+        if userEnabledRPC && showAlbumArtwork && artworkLookupTask == nil && resolvedArtworkURL == nil &&
+                    (artworkRetryAt == nil || artworkRetryAt! <= Date()) &&
                     !playback.title.isEmpty && !playback.artist.isEmpty {
+            var nativeArtwork = playback.artworkURL
+            if let entry = SystemMusicPlayer.shared.queue.currentEntry, let item = entry.item,
+               case .song(let song) = item, song.id.rawValue == playback.id {
+                nativeArtwork = entry.artwork?.url(width: 600, height: 600) ?? nativeArtwork
+            }
+            let candidateArtwork = nativeArtwork
             artworkLookupTask = Task { @MainActor in
-                let url = await ArtworkLookup.shared.validatedURL(native: playback.artworkURL, title: playback.title, artist: playback.artist)
+                let url = await ArtworkLookup.shared.validatedURL(native: candidateArtwork, title: playback.title, artist: playback.artist)
                 guard !Task.isCancelled, artworkLookupKey == key else { return }
                 resolvedArtworkURL = url
                 if url == nil {
@@ -548,11 +569,17 @@ struct ContentView: View {
         )
     }
 
-    private func updateDiscordDirectly(with playback: NowPlayingData) {
+    private func updateDiscordDirectly(with playback: NowPlayingData, paused: Bool = false) {
         if let until = Diagnostics.shared.testUntil, until > Date() { return }
         let currentKey = playback.id + "|" + playback.title + "|" + playback.artist
-        let discordArtwork = currentKey == artworkLookupKey ? resolvedArtworkURL : nil
-        Diagnostics.shared.capture(title: playback.title, artist: playback.artist, duration: playback.duration, position: playback.playbackTime, hasArtwork: discordArtwork != nil)
+        let discordArtwork = showAlbumArtwork && currentKey == artworkLookupKey ? resolvedArtworkURL : nil
+        discord.setPresencePresentation(headerSong: headerSong, logo: showMusicLogo,
+            timestamps: showTimestamps, appleButton: showAppleButton, irpcButton: showIRPCButton,
+            songURL: songURL(for: playback), paused: paused)
+        Diagnostics.shared.capture(title: playback.title, artist: playback.artist, duration: playback.duration,
+            position: playback.playbackTime, hasArtwork: discordArtwork != nil, paused: paused,
+            headerSong: headerSong, timestamps: showTimestamps, musicLogo: showMusicLogo,
+            appleButton: showAppleButton && songURL(for: playback) != nil, irpcButton: showIRPCButton)
         discord.updateCurrentPlayback(
             id: playback.id,
             title: playback.title,
@@ -605,9 +632,7 @@ struct ContentView: View {
 
         if enabled {
             discord.startPresenceUpdates()
-            if manager.isPlaying {
-                Task { await updateDiscordWithCurrentSong() }
-            }
+            Task { await updateNowPlaying() }
         } else {
             discord.stopPresenceUpdates()
         }

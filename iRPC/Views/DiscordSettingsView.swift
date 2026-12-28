@@ -18,6 +18,8 @@ public struct DiscordSettingsView: View {
     @Binding var isAuthenticating: Bool
     let nowPlaying: NowPlayingData
     let isPlaying: Bool
+    let isPaused: Bool
+    let songURL: URL?
     let refreshPresence: () -> Void
     
     @StateObject private var viewModel: DiscordSettingsViewModel
@@ -38,9 +40,11 @@ public struct DiscordSettingsView: View {
         discord.isAuthenticated && viewModel.isUserDataLoaded
     }
     
-    public init(discord: DiscordManager, isAuthenticating: Binding<Bool>, nowPlaying: NowPlayingData, isPlaying: Bool, refreshPresence: @escaping () -> Void) {
+    public init(discord: DiscordManager, isAuthenticating: Binding<Bool>, nowPlaying: NowPlayingData, isPlaying: Bool, isPaused: Bool, songURL: URL?, refreshPresence: @escaping () -> Void) {
         self.nowPlaying = nowPlaying
         self.isPlaying = isPlaying
+        self.isPaused = isPaused
+        self.songURL = songURL
         self.refreshPresence = refreshPresence
         self.discord = discord
         self._isAuthenticating = isAuthenticating
@@ -70,6 +74,9 @@ public struct DiscordSettingsView: View {
             }
 
             Section {
+                NavigationLink("Rich Presence") {
+                    PresenceSettingsView(playback: nowPlaying, isPlaying: isPlaying, isPaused: isPaused, songURL: songURL)
+                }
                 NavigationLink("Diagnostics") {
                     DiagnosticsView(discord: discord, nowPlaying: nowPlaying, isPlaying: isPlaying, refreshPresence: refreshPresence)
                 }

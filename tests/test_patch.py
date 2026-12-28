@@ -37,6 +37,14 @@ class SDKPatchTests(unittest.TestCase):
             self.assertIn("blockedAfterFailure = true", source)
             self.assertIn("setArtistArtworkURL", source)
             self.assertIn("Discord_ActivityAssets_SetSmallImage", source)
+            self.assertIn("Discord_Activity_AddButton", source)
+            self.assertIn("IRPCPresencePolicy.timestampBounds", source)
+            self.assertIn("presentationPaused", source)
+            self.assertIn("apple_music", source)
+            self.assertIn("for ptr in context.buttonBuffers { ptr.deallocate() }", source)
+            self.assertIn("IRPCPresencePolicy.estimatedPosition", source)
+            self.assertIn("throttleWork", source)
+            self.assertNotIn("Timer.scheduledTimer(withTimeInterval: presenceUpdateInterval", source)
 
     def test_old_patch_marker_fails_without_modifying_it(self):
         with tempfile.TemporaryDirectory() as directory:

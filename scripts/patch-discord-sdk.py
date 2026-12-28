@@ -444,5 +444,137 @@ replace("\t\tartistArtworkURL = url\n", "\t\tartistArtworkURL = url\n\t\tblocked
 replace("\t\tdiagnosticImagesEnabled = enabled\n", "\t\tdiagnosticImagesEnabled = enabled\n\t\tblockedAfterFailure = false\n")
 replace("\t\tdiagnosticListening = enabled\n", "\t\tdiagnosticListening = enabled\n\t\tblockedAfterFailure = false\n")
 
+
+# iRPC presentation uses the bundled, documented C activity API. This SDK
+# accepts Playing in production; its Listening comparison remains diagnostic.
+replace("\tprivate var artistArtworkURL: URL?", """\tprivate var presentationHeaderSong = false
+\tprivate var presentationLogo = true
+\tprivate var presentationTimestamps = true
+\tprivate var presentationAppleButton = true
+\tprivate var presentationIRPCButton = true
+\tprivate var presentationPaused = false
+\tprivate var presentationSongURL: URL?
+\tprivate var artistArtworkURL: URL?""")
+replace("\tpublic func requestPresenceRefresh() {", """\tpublic func setPresencePresentation(headerSong: Bool, logo: Bool, timestamps: Bool,
+\t\tappleButton: Bool, irpcButton: Bool, songURL: URL?, paused: Bool) {
+\t\tlet safeURL = IRPCPresencePolicy.appleMusicSongURL(songURL)
+\t\tguard headerSong != presentationHeaderSong || logo != presentationLogo ||
+\t\t\ttimestamps != presentationTimestamps || appleButton != presentationAppleButton ||
+\t\t\tirpcButton != presentationIRPCButton || paused != presentationPaused ||
+\t\t\tsafeURL != presentationSongURL else { return }
+\t\tpresentationHeaderSong = headerSong
+\t\tpresentationLogo = logo
+\t\tpresentationTimestamps = timestamps
+\t\tpresentationAppleButton = appleButton
+\t\tpresentationIRPCButton = irpcButton
+\t\tpresentationSongURL = safeURL
+\t\tpresentationPaused = paused
+\t\tblockedAfterFailure = false
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func requestPresenceRefresh() {""")
+replace("\t\tblockedAfterFailure = false\n\t\tlastSentAt = 0\n\t\tpublishIfNeeded()\n\t}\n\n\tpublic func setArtistArtworkURL", "\t\tblockedAfterFailure = false\n\t\tguard !inFlight else { return }\n\t\tlastSentAt = 0\n\t\tpublishIfNeeded()\n\t}\n\n\tpublic func setArtistArtworkURL")
+replace("previousPosition: lastCurrentTime, position: info.currentTime) else { return }", "previousPosition: lastCurrentTime, position: info.currentTime, paused: presentationPaused) else { return }")
+replace("\t\tif diagnosticImagesEnabled, let url = artistArtworkURL, validateAssetURL(url) {\n\t\t\tvar small = makeDiscordString(from: url.absoluteString)", "\t\tif diagnosticImagesEnabled && presentationLogo {\n\t\t\tvar small = makeDiscordString(from: \"apple_music\")")
+replace('let namePtr = makeStringBuffer(from: "Apple Music").ptr', 'let displayName = IRPCPresencePolicy.activityText(presentationHeaderSong ? title : artist, minimumBytes: 2)\n\t\tlet namePtr = makeStringBuffer(from: displayName).ptr')
+replace('nameStr.size = "Apple Music".utf8.count', 'nameStr.size = displayName.utf8.count')
+replace('let safeState = IRPCPresencePolicy.activityText("by \\(artist)", minimumBytes: 2)', 'let safeState = IRPCPresencePolicy.activityText(presentationPaused ? "Paused · \\(artist)" : artist, minimumBytes: 2)')
+replace("""\t\tif duration.isFinite && duration > 0 && duration < 86400 && currentTime.isFinite {
+\t\t\tlet now = Date().timeIntervalSince1970
+\t\t\tlet position = min(max(currentTime, 0), duration)
+\t\t\tlet start = max(0, now - position)
+\t\t\tDiscord_ActivityTimestamps_SetStart(&timestamps, UInt64(start * 1000))
+\t\t\tDiscord_ActivityTimestamps_SetEnd(&timestamps, UInt64((start + duration) * 1000))
+\t\t\tDiscord_Activity_SetTimestamps(&activity, &timestamps)
+\t\t}""", """\t\tif let bounds = IRPCPresencePolicy.timestampBounds(now: Date().timeIntervalSince1970,
+\t\t\tposition: currentTime, duration: duration, paused: presentationPaused, enabled: presentationTimestamps) {
+\t\t\tDiscord_ActivityTimestamps_SetStart(&timestamps, bounds.start)
+\t\t\tDiscord_ActivityTimestamps_SetEnd(&timestamps, bounds.end)
+\t\t\tDiscord_Activity_SetTimestamps(&activity, &timestamps)
+\t\t}""")
+replace("\t\tlet artistPtr: UnsafeMutablePointer<UInt8>?\n", "\t\tlet artistPtr: UnsafeMutablePointer<UInt8>?\n\t\tlet buttonBuffers: [UnsafeMutablePointer<UInt8>]\n")
+replace("\t\t\t\t\tcontext.artistPtr?.deallocate()", "\t\t\t\t\tcontext.artistPtr?.deallocate()\n\t\t\t\t\tfor ptr in context.buttonBuffers { ptr.deallocate() }")
+replace("\t\t// Create context for cleanup", """\t\tvar buttonBuffers: [UnsafeMutablePointer<UInt8>] = []
+\t\tfunc addButton(_ label: String, _ url: String) {
+\t\t\tvar button = Discord_ActivityButton()
+\t\t\tDiscord_ActivityButton_Init(&button)
+\t\t\tdefer { Discord_ActivityButton_Drop(&button) }
+\t\t\tlet labelBuffer = makeStringBuffer(from: label)
+\t\t\tlet urlBuffer = makeStringBuffer(from: url)
+\t\t\tbuttonBuffers.append(labelBuffer.ptr)
+\t\t\tbuttonBuffers.append(urlBuffer.ptr)
+\t\t\tvar labelValue = Discord_String()
+\t\t\tlabelValue.ptr = labelBuffer.ptr
+\t\t\tlabelValue.size = Int(labelBuffer.size)
+\t\t\tvar urlValue = Discord_String()
+\t\t\turlValue.ptr = urlBuffer.ptr
+\t\t\turlValue.size = Int(urlBuffer.size)
+\t\t\tDiscord_ActivityButton_SetLabel(&button, labelValue)
+\t\t\tDiscord_ActivityButton_SetUrl(&button, urlValue)
+\t\t\tDiscord_Activity_AddButton(&activity, &button)
+\t\t}
+\t\tif presentationAppleButton, let url = presentationSongURL {
+\t\t\taddButton(\"Listen on Apple Music\", url.absoluteString)
+\t\t}
+\t\tif presentationIRPCButton { addButton(\"Get iRPC\", \"https://github.com/carteraccs/irpc\") }
+
+\t\t// Create context for cleanup""")
+replace("\t\t\tartistPtr: artistPtr\n\t\t)", "\t\t\tartistPtr: artistPtr,\n\t\t\tbuttonBuffers: buttonBuffers\n\t\t)")
+
+
+# Avoid periodic submissions using stale playback positions. Coalesce track and
+# option changes behind the minimum interval instead of losing the last change.
+replace("\tprivate var retryWork: DispatchWorkItem?", "\tprivate var throttleWork: DispatchWorkItem?\n\tprivate var retryWork: DispatchWorkItem?")
+replace("""\t\tguard IRPCPresencePolicy.shouldSend(lastSentAt: lastSentAt, now: now, changed: changed,
+\t\t\tpreviousPosition: lastCurrentTime, position: info.currentTime, paused: presentationPaused) else { return }""", """\t\tguard IRPCPresencePolicy.shouldSend(lastSentAt: lastSentAt, now: now, changed: changed,
+\t\t\tpreviousPosition: lastCurrentTime, position: info.currentTime, paused: presentationPaused) else {
+\t\t\tif changed && throttleWork == nil {
+\t\t\t\tlet delay = max(0.05, 4 - max(0, now - lastSentAt))
+\t\t\t\tlet work = DispatchWorkItem { [weak self] in
+\t\t\t\t\tself?.throttleWork = nil
+\t\t\t\t\tself?.publishIfNeeded()
+\t\t\t\t}
+\t\t\t\tthrottleWork = work
+\t\t\t\tDispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+\t\t\t}
+\t\t\treturn
+\t\t}""")
+replace("\t\tlastId = info.id\n", "\t\tthrottleWork?.cancel()\n\t\tthrottleWork = nil\n\t\tlastId = info.id\n")
+replace("\tpublic func clearPlayback() {\n\t\tblockedAfterFailure", "\tpublic func clearPlayback() {\n\t\tthrottleWork?.cancel()\n\t\tthrottleWork = nil\n\t\tblockedAfterFailure")
+replace("\tprivate func stopUpdates() async {\n", "\tprivate func stopUpdates() async {\n\t\tthrottleWork?.cancel()\n\t\tthrottleWork = nil\n")
+replace("""\t\t// A periodic fallback; normal track changes are handled by updateCurrentPlayback.
+\t\tupdateTimer = Timer.scheduledTimer(withTimeInterval: presenceUpdateInterval, repeats: true) { [weak self] _ in
+\t\t\tTask { @MainActor in
+\t\t\t\tself?.publishIfNeeded()
+\t\t\t}
+\t\t}""", "\t\t// Playback events and a bounded one-shot throttle drive updates.")
+
+
+# Account for time spent waiting on the send throttle or rate limit.
+replace("\tprivate var presentationPaused = false", "\tprivate var playbackObservedAt: TimeInterval = 0\n\tprivate var presentationPaused = false")
+replace("\t\tcurrentPlaybackInfo = (id, title, artist, duration, currentTime, artworkURL)\n\t\tpublishIfNeeded()", "\t\tcurrentPlaybackInfo = (id, title, artist, duration, currentTime, artworkURL)\n\t\tplaybackObservedAt = ProcessInfo.processInfo.systemUptime\n\t\tpublishIfNeeded()")
+replace("\t\tlet changed = info.id != lastId", "\t\tlet position = IRPCPresencePolicy.estimatedPosition(position: info.currentTime, duration: info.duration, elapsed: now - playbackObservedAt, paused: presentationPaused)\n\t\tlet changed = info.id != lastId")
+replace("previousPosition: lastCurrentTime, position: info.currentTime, paused: presentationPaused)", "previousPosition: lastCurrentTime, position: position, paused: presentationPaused)")
+replace("\t\tlastCurrentTime = info.currentTime\n", "\t\tlastCurrentTime = position\n")
+replace("\t\t\tawait self.updateRichPresence(id: current.id, title: current.title, artist: current.artist,\n\t\t\t\tduration: current.duration, currentTime: current.currentTime, artworkURL: current.artworkURL)", """\t\t\tlet adjusted = IRPCPresencePolicy.estimatedPosition(position: current.currentTime, duration: current.duration,
+\t\t\t\telapsed: ProcessInfo.processInfo.systemUptime - self.playbackObservedAt, paused: self.presentationPaused)
+\t\t\tawait self.updateRichPresence(id: current.id, title: current.title, artist: current.artist,
+\t\t\t\tduration: current.duration, currentTime: adjusted, artworkURL: current.artworkURL)""")
+
+
+# Manual refresh clears permanent failures without bypassing the send interval.
+replace("""\tpublic func requestPresenceRefresh() {
+\t\tblockedAfterFailure = false
+\t\tguard !inFlight else { return }
+\t\tlastSentAt = 0
+\t\tpublishIfNeeded()
+\t}""", """\tpublic func requestPresenceRefresh() {
+\t\tblockedAfterFailure = false
+\t\tlastTitle = \"\"
+\t\tguard !inFlight else { return }
+\t\tpublishIfNeeded()
+\t}""")
+
 path.chmod(path.stat().st_mode | stat.S_IWUSR)
 path.write_text(marker + patch_hash + "\n" + source)

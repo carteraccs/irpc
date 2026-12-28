@@ -207,7 +207,7 @@ struct DiagnosticsView: View {
             diagnostics.testUntil = Date().addingTimeInterval(20)
             discord.setDiagnosticListening(listening)
             discord.setDiagnosticImagesEnabled(name == "Discord asset resolution")
-            diagnostics.capture(title: "Testing iRPC", artist: "iRPC", duration: 0, position: 0, hasArtwork: name == "Discord asset resolution", activityType: expected)
+            diagnostics.capture(title: "Testing iRPC", artist: "iRPC", duration: 0, position: 0, hasArtwork: name == "Discord asset resolution", activityType: expected, musicLogo: name == "Discord asset resolution")
             if !wasRunning { discord.startPresenceUpdates() }
             discord.updateCurrentPlayback(id: diagnosticID, title: "Testing iRPC", artist: "iRPC", duration: 0, currentTime: 0, artworkURL: name == "Discord asset resolution" ? nowPlaying.artworkURL : nil)
             defer {

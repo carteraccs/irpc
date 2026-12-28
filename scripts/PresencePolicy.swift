@@ -13,6 +13,39 @@ struct IRPCPresencePolicy {
         return result
     }
 
+    static func estimatedPosition(position: Double, duration: Double, elapsed: Double, paused: Bool) -> Double {
+        guard position.isFinite else { return 0 }
+        let advance = !paused && elapsed.isFinite ? max(0, elapsed) : 0
+        let result = max(0, position + advance)
+        return duration.isFinite && duration > 0 ? min(result, duration) : result
+    }
+
+    static func timestampBounds(now: Double, position: Double, duration: Double, paused: Bool, enabled: Bool) -> (start: UInt64, end: UInt64)? {
+        guard enabled, !paused, now.isFinite, now > 0, duration.isFinite,
+              duration > 0, duration < 86400, position.isFinite else { return nil }
+        let start = max(0, now - min(max(position, 0), duration))
+        return (UInt64(start * 1000), UInt64((start + duration) * 1000))
+    }
+
+    static func pausedState(artist: String, position: Double, duration: Double, showTime: Bool) -> String {
+        guard showTime, position.isFinite, duration.isFinite, duration > 0, duration < 86400 else {
+            return "Paused · \(artist)"
+        }
+        func time(_ seconds: Double) -> String {
+            let value = Int(max(0, min(seconds, 86400)))
+            return String(format: "%d:%02d", value / 60, value % 60)
+        }
+        return "Paused \(time(min(max(position, 0), duration)))/\(time(duration)) · \(artist)"
+    }
+
+    static func appleMusicSongURL(_ url: URL?) -> URL? {
+        guard let url = url, url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "music.apple.com", url.user == nil, url.password == nil,
+              url.fragment == nil, url.pathComponents.contains(where: { $0 == "album" || $0 == "song" }),
+              url.absoluteString.utf8.count <= 512 else { return nil }
+        return url
+    }
+
     static func shouldRetryPresence(retryable: Bool, running: Bool, hasPlayback: Bool) -> Bool {
         retryable && running && hasPlayback
     }
@@ -28,10 +61,14 @@ struct IRPCPresencePolicy {
     }
 
     static func shouldSend(lastSentAt: Double, now: Double, changed: Bool,
-                           previousPosition: Double, position: Double) -> Bool {
+                           previousPosition: Double, position: Double, paused: Bool = false) -> Bool {
         guard lastSentAt > 0 else { return true }
         let elapsed = max(0, now - lastSentAt)
+        if paused {
+            let seeked = position.isFinite && previousPosition.isFinite && abs(position - previousPosition) > 1
+            return elapsed >= 4 && (changed || seeked)
+        }
         let seeked = position.isFinite && previousPosition.isFinite && abs(position - (previousPosition + elapsed)) > 3
-        return elapsed >= 4 && (changed || seeked || elapsed >= 30)
+        return elapsed >= 4 && (changed || seeked)
     }
 }
