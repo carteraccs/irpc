@@ -46,6 +46,51 @@ struct IRPCPresencePolicy {
         return url
     }
 
+    enum ImageRecovery: Equatable { case none, small, large, both }
+
+    static func imageReference(_ value: String) -> String? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.utf8.count <= 256 else { return nil }
+        if text.lowercased().hasPrefix("https://") {
+            guard let url = URL(string: text), url.scheme?.lowercased() == "https",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil, url.fragment == nil,
+                  !(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).contains(where: {
+                      ["token", "access_token", "auth", "authorization", "password", "secret", "signature", "sig", "key", "api_key"].contains($0.name.lowercased())
+                  }) else { return nil }
+            return url.absoluteString
+        }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
+        return text.unicodeScalars.allSatisfy { allowed.contains($0) } ? text : nil
+    }
+
+    static func imageCandidate(custom: String?, album: String?, fallback: String?, rejected: Set<String>) -> String? {
+        [custom, album, fallback].compactMap { $0 }.first { !rejected.contains($0) }
+    }
+
+    static func requiresReauthorization(retryable: Bool) -> Bool { !retryable }
+
+    static func shouldFallbackListening(errorType: Int, description: String, requested: Bool, diagnostic: Bool, alreadyFallback: Bool) -> Bool {
+        errorType == 6 && requested && !diagnostic && !alreadyFallback && description.lowercased().contains("activity type")
+    }
+
+    static func imageRecovery(errorType: Int, description: String, hasLarge: Bool, hasSmall: Bool) -> ImageRecovery {
+        guard errorType == 6 else { return .none }
+        let error = description.lowercased()
+        guard error.contains("image") || error.contains("asset") else { return .none }
+        if error.contains("small") { return hasSmall ? .small : .none }
+        if error.contains("large") { return hasLarge ? .large : .none }
+        if hasLarge && hasSmall { return .both }
+        if hasSmall { return .small }
+        if hasLarge { return .large }
+        return .none
+    }
+
+    static func tokenBelongs(tokenID: String, applicationID: UInt64) -> Bool {
+        if tokenID.hasPrefix("app:") { return tokenID.hasPrefix("app:\(applicationID):") }
+        // Pre-existing unscoped tokens belong only to iRPC's original application.
+        return applicationID == 1_370_062_110_272_520_313
+    }
+
     static func shouldRetryPresence(retryable: Bool, running: Bool, hasPlayback: Bool) -> Bool {
         retryable && running && hasPlayback
     }
@@ -61,14 +106,15 @@ struct IRPCPresencePolicy {
     }
 
     static func shouldSend(lastSentAt: Double, now: Double, changed: Bool,
-                           previousPosition: Double, position: Double, paused: Bool = false) -> Bool {
+                           previousPosition: Double, position: Double, paused: Bool = false, minimumInterval: Double = 4) -> Bool {
         guard lastSentAt > 0 else { return true }
         let elapsed = max(0, now - lastSentAt)
+        let interval = minimumInterval.isFinite ? min(60, max(4, minimumInterval)) : 4
         if paused {
             let seeked = position.isFinite && previousPosition.isFinite && abs(position - previousPosition) > 1
-            return elapsed >= 4 && (changed || seeked)
+            return elapsed >= interval && (changed || seeked)
         }
         let seeked = position.isFinite && previousPosition.isFinite && abs(position - (previousPosition + elapsed)) > 3
-        return elapsed >= 4 && (changed || seeked)
+        return elapsed >= interval && (changed || seeked)
     }
 }

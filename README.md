@@ -99,47 +99,48 @@ patch. Codemagic runs the portable tests before invoking the same script and
 packaging an unsigned IPA. A direct Xcode build needs the same patched package
 checkout; the app's diagnostic activity tests depend on the patched wrapper.
 
-## Rich Presence appearance
+## Discord application and presence
 
-Settings → Rich Presence offers a Discord-style preview and controls for the
-requested header source, album artwork, Apple Music logo, timestamps, paused
-activity, and both links. Song links use the current MusicKit `Song.url`; the
-Apple Music button is omitted when a direct HTTPS song URL is unavailable. The
-Get iRPC button links to this repository. [Discord's documentation](https://docs.discord.com/developers/discord-social-sdk/development-guides/setting-rich-presence) says custom
-buttons are visible to other users, not the account publishing the activity.
+The default iRPC application does not require registered image assets. Settings →
+Discord Application optionally accepts a custom public application ID, name,
+large/small image keys or HTTPS URLs, and fallback image. Save applies the
+configuration; switching IDs disconnects the old SDK client and creates a new
+one. Each application's OAuth session is kept separate. Legacy unscoped sessions
+are used only with iRPC's original application. A new application must be
+authorized separately; no client secret is requested. Configure the application
+and mobile authorization in the [Discord Developer Portal](https://discord.com/developers/applications).
+
+Settings → Rich Presence offers a **local preview**, not confirmation of a
+published activity. It controls song, artist, album and custom activity text;
+large/small image text; artwork visibility; timestamps; pause behavior; activity
+type; buttons; and the minimum update interval. Song links use the current
+MusicKit `Song.url` and are omitted when a direct HTTPS song URL is unavailable.
+Discord says custom buttons are visible to other users rather than the account
+publishing the activity.
 
 The pinned native Discord SDK is version 1.0.0. Its header says the application
 name is overwritten, and its binary contains a Playing-only validation message.
-Normal presence therefore uses Playing to avoid the previously observed request
-failures. The requested artist/song name is passed through `SetName`, but this
-SDK may replace it with the Discord application's registered name. Consequently
-the exact “Listening to [artist]” header and a Discord-native listening progress
-bar are **not guaranteed**. Discord's current documentation describes name
-customization and more activity types, but those docs describe a newer SDK.
-Upgrading requires an application-authorized SDK download from Discord's
-Developer Portal, integration against its headers and binaries, and device
-verification. The optional Listening comparison remains available in Diagnostics.
+Playing is the default. Listening can be requested; if the SDK returns an
+activity-type validation error, iRPC retries as Playing. The exact “Listening to
+[artist]” header and a Discord-native listening progress bar are not guaranteed.
+A newer SDK requires an application-authorized Developer Portal download and
+compatibility testing; this project does not use self-bot credentials or modify
+SDK binaries.
 
-To display the Apple Music small image, upload an appropriately licensed,
-Apple-provided icon (see [Apple's identity guidelines](https://marketing.services.apple/apple-music-identity-guidelines)) to the Discord application's Rich Presence Art Assets with
-the key `apple_music`. The preview uses a generic note placeholder and does not
-verify the portal asset. If the key is absent, Discord may omit the image or
-reject the activity; turn off the logo in Settings while investigating.
+The previously reported `Unable to resolve small image asset: apple_music`
+error came from a hardcoded key. It is no longer submitted by default. When an
+SDK validation error identifies an invalid large or small image, iRPC excludes
+the offending reference and retries through the normal throttle. If no image
+remains, it sends text-only presence. Rejected references are cached for the
+session to avoid repeating the same validation failure; Clear Artwork Cache
+allows another attempt. The app cannot guarantee that Discord's image proxy will
+render an otherwise valid URL.
 
-For playing tracks, start and end timestamps are derived from MusicKit's current
-position and duration, including time spent waiting for throttling. On pause,
-the previous activity is cleared immediately; when paused presence is enabled,
-a replacement omits timestamps and shows a static position in its state. When
-paused presence is disabled, the activity stays cleared. Track changes and
-seeks are coalesced behind the minimum send interval; unchanged playback no
-longer causes periodic presence submissions. iOS can suspend the app in the
-background, so resume and synchronization still require device verification.
-
-The original `HTTP 0` label was misleading: zero is `HttpStatusCode_None`, and
-the SDK only supplies HTTP status for HTTP errors. Diagnostics shows the native
-error category, code, sanitized text, retryability and duration. Device callback
-logs are required to establish the exact failure. Connected or Ready alone does
-not prove an activity was accepted or displayed.
+For playing tracks, timestamps derive from MusicKit's position and duration,
+including time spent waiting for throttling. On pause, the previous activity is
+cleared; if paused presence is enabled, a replacement omits timestamps and shows
+a static position. Unchanged playback is deduplicated. iOS may suspend the app
+in the background, so continuous background updates are not guaranteed.
 
 Diagnostics includes a toolbar Copy Logs action, filtered and individual log
 copying, native sharing and TXT export, and a report with app/SDK versions,
@@ -150,18 +151,24 @@ also have the current track and artist replaced. Redaction is best effort, not a
 proof that arbitrary text contains no personal information. Review reports
 before sharing. The preview describes native SDK fields rather than wire JSON.
 
-Artwork lookup is asynchronous and coalesced, and presence is sent without
-waiting for a lookup. Only HTTPS URLs within the SDK's 256-byte asset limit are
-submitted to Discord. Failed album image loads show a music-note fallback and
-try a catalog alternative; the inspector can fetch and decode an image and
-report its response, dimensions and local URL-cache state. It cannot verify
-Discord's image proxy or display. Artist artwork is looked up through MusicKit catalog top results and matched by
-artist name for the in-app player; missing or unauthorized artist artwork falls
-back to a generic icon. Discord's optional small image uses the registered Apple
-Music asset instead. Discord's application
-icon and named assets depend on its developer portal configuration; no unverified
-asset identifier is hard-coded. The bundled Discord logo has its own vector image
-asset.
+Artwork lookup is asynchronous and does not delay the first presence. The
+fallback order is current album artwork, Apple Music catalog artwork, artist
+artwork when available, the configured fallback, then text only. A custom large
+image, when supplied, takes precedence. Successful and failed lookups are bounded
+and cached; artist catalog errors are backed off for 15 minutes. Image inspection
+reports HTTP response, decoding, dimensions and URL-cache state; it cannot verify
+Discord rendering.
+
+MusicKit's `MusicTokenRequestError` can reflect account, authorization, developer
+token, or App ID configuration problems. The code cannot enable a developer
+account service or generate a valid signing identity itself. Apple documents
+that MusicKit is enabled under the App ID's **App Services**, rather than by
+adding a `com.apple.developer.musickit` entitlement. Enable MusicKit there, use
+a properly signed provisioning profile, sign in to Apple Music, and grant Music
+access. MusicKit normally supplies the developer token automatically. See
+[Apple's MusicKit documentation](https://developer.apple.com/documentation/musickit)
+and [Apple DTS's entitlement explanation](https://developer.apple.com/forums/thread/784114).
+An unsigned Codemagic IPA alone cannot validate those account and signing steps.
 
 The wrapper serializes and deduplicates presence updates, retries retryable
 failures with exponential backoff and the SDK's retry-after, and defers to the
@@ -176,6 +183,6 @@ Portable checks:
 
 ```sh
 python3 -m unittest discover -s tests -v
-swiftc scripts/PresencePolicy.swift iRPC/Models/DiagnosticRedaction.swift tests/main.swift -o /tmp/irpc-policy-tests
+swiftc scripts/PresencePolicy.swift iRPC/Models/DiagnosticRedaction.swift iRPC/Models/DiscordApplicationConfiguration.swift tests/main.swift -o /tmp/irpc-policy-tests
 /tmp/irpc-policy-tests
 ```

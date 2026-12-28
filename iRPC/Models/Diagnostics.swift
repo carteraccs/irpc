@@ -26,12 +26,18 @@ final class Diagnostics: ObservableObject {
     @Published var retryAt: Date?
     @Published var lastLatency: Double?
     @Published var artworkLatency: Double?
+    @Published var artworkSource = "Not resolved"
+    @Published var requestedActivityType = "Playing"
+    @Published var musicKitIssue = "None recorded"
+    @Published var authenticationRecovery = "No recovery required"
     @Published var failures = 0
     @Published var retries = 0
     @Published var payload = "No presence request captured"
     var testUntil: Date?
     @Published var sdkStatus = "Awaiting SDK status"
     private var observer: NSObjectProtocol?
+    private var lastCaptureSignature = ""
+    private var lastCaptureAt = Date.distantPast
     private let cpuStartTime = ProcessInfo.processInfo.systemUptime
     private let cpuStartSeconds = Diagnostics.processCPUSeconds()
     private init() {
@@ -51,9 +57,20 @@ final class Diagnostics: ObservableObject {
         switch event {
         case "status":
             sdkStatus = info["status"] as? String ?? "Unknown"
+            if sdkStatus == "Ready" { authenticationRecovery = "No recovery required" }
             let error = info["error"] as? Int ?? 0
             let detail = info["detail"] as? Int ?? 0
             log(error == 0 ? .info : .warning, "Discord connection: \(sdkStatus), error \(error), detail \(detail)")
+        case "assetSelection":
+            let source = info["source"] as? String ?? "Unknown"
+            let small = info["small"] as? Bool ?? false
+            let description = source + (small ? " · small image configured" : " · no small image")
+            if artworkSource != description { artworkSource = description; log(.debug, "Artwork: \(description)") }
+        case "activityFallback":
+            log(.warning, "Listening is unsupported by this SDK; retrying as Playing")
+        case "authRecovery":
+            authenticationRecovery = (info["required"] as? Bool ?? false) ? "Reconnect the Discord account" : "Retrying a transient authentication failure"
+            log(.warning, authenticationRecovery)
         case "sdkLog":
             let severity = info["severity"] as? String ?? "WARN"
             let message = info["message"] as? String ?? "SDK event"
@@ -73,7 +90,7 @@ final class Diagnostics: ObservableObject {
             let message = "\(type): \(http), \(category) (type \(nativeType)), code \(code), retryable \(retryable). \(description)"
             retryAt = nil
             lastPresenceResult = (UUID(), type, info["diagnosticID"] as? String ?? "", success, message)
-            if success { lastSuccess = Date(); retryAt = nil; log(.info, "Presence accepted: \(type)") }
+            if success { lastSuccess = Date(); retryAt = nil; authenticationRecovery = "No recovery required"; log(.info, "Presence accepted: \(type)") }
             else { lastFailure = Date(); lastFailureDescription = message; failures += 1; log(.error, "Presence failed: \(message)") }
         case "retry":
             retries += 1
@@ -89,11 +106,31 @@ final class Diagnostics: ObservableObject {
         if succeeded { log(.debug, "Artwork request completed") }
         else { failures += 1; log(.warning, "Artwork request failed (HTTP \(status ?? 0))") }
     }
-    func capture(title: String, artist: String, duration: Double, position: Double, hasArtwork: Bool, activityType: String = "Playing", paused: Bool = false, headerSong: Bool = false, timestamps: Bool = true, musicLogo: Bool = true, appleButton: Bool = false, irpcButton: Bool = false) {
+    func capture(title: String, artist: String, duration: Double, position: Double, hasArtwork: Bool, activityType: String = "Playing", paused: Bool = false, headerSong: Bool = false, timestamps: Bool = true, musicLogo: Bool = true, appleButton: Bool = false, irpcButton: Bool = false, customName: Bool = false, showTitle: Bool = true, showArtist: Bool = true, showAlbum: Bool = false, hasCustomText: Bool = false) {
+        let signature = "\(title)|\(artist)|\(activityType)|\(paused)|\(headerSong)|\(timestamps)|\(musicLogo)|\(appleButton)|\(irpcButton)|\(hasArtwork)|\(customName)|\(showTitle)|\(showArtist)|\(showAlbum)|\(hasCustomText)"
+        let now = Date()
+        guard signature != lastCaptureSignature || now.timeIntervalSince(lastCaptureAt) >= 5 else { return }
+        lastCaptureSignature = signature
+        lastCaptureAt = now
         let safeDuration = duration.isFinite ? max(0, duration) : 0
         let safePosition = position.isFinite ? max(0, position) : 0
-        let object: [String: Any] = ["type": activityType, "name": headerSong ? "[song title redacted]" : "[artist redacted]", "details": "[song title redacted]", "state": paused ? "Paused · [artist redacted]" : "[artist redacted]", "duration_seconds": safeDuration, "position_seconds": safePosition, "timestamps_enabled": timestamps && !paused, "artwork": hasArtwork ? "[URL redacted]" : "none", "logo": musicLogo ? "apple_music asset" : "none", "apple_button": appleButton, "irpc_button": irpcButton]
+        let name = customName ? "[custom name redacted]" : (headerSong ? "[song title redacted]" : "[artist redacted]")
+        let details = hasCustomText ? "[custom text redacted]" : (showTitle ? "[song title redacted]" : "Apple Music")
+        let state = [paused ? "Paused" : "", showArtist ? "[artist redacted]" : "", showAlbum ? "[album redacted]" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        let object: [String: Any] = ["type": activityType, "name": name, "details": details, "state": state, "duration_seconds": safeDuration, "position_seconds": safePosition, "timestamps_enabled": timestamps && !paused, "large_image": hasArtwork ? "[image reference redacted]" : "none", "small_image": musicLogo ? "[image reference redacted]" : "none", "apple_button": appleButton, "irpc_button": irpcButton]
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), let text = String(data: data, encoding: .utf8) { payload = text }
+    }
+    func sessionChanged() {
+        sdkStatus = "Disconnected"
+        authenticationRecovery = "Checking the selected application's session"
+        lastSuccess = nil
+        lastFailure = nil
+        lastFailureDescription = "None recorded for this application"
+        lastPresenceResult = nil
+        retryAt = nil
+        payload = "No presence request captured for this application"
+        artworkSource = "Not resolved"
+        lastCaptureSignature = ""
     }
     func clear() { entries.removeAll(); failures = 0; retries = 0 }
     func logText(filteredBy query: String = "") -> String {

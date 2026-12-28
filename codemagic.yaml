@@ -11,7 +11,7 @@ workflows:
           set -euo pipefail
           xcodebuild -version
           python3 -m unittest discover -s tests -v
-          swiftc scripts/PresencePolicy.swift iRPC/Models/DiagnosticRedaction.swift tests/main.swift -o /tmp/irpc-policy-tests
+          swiftc scripts/PresencePolicy.swift iRPC/Models/DiagnosticRedaction.swift iRPC/Models/DiscordApplicationConfiguration.swift tests/main.swift -o /tmp/irpc-policy-tests
           /tmp/irpc-policy-tests
           IRPC_PACKAGE_DIR="$CM_BUILD_DIR/build/SourcePackages" IRPC_DERIVED_DATA="$CM_BUILD_DIR/build/DerivedData" scripts/build-ios.sh CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Package unsigned IPA

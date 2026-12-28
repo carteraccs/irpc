@@ -1,6 +1,7 @@
 import SwiftUI
 import DiscordSocialKit
 import NowPlayingKit
+import MusicKit
 import UniformTypeIdentifiers
 import UIKit
 
@@ -27,10 +28,12 @@ private struct DiagnosticTextFile: FileDocument {
 struct DiagnosticsView: View {
     @ObservedObject var discord: DiscordManager
     @ObservedObject private var diagnostics = Diagnostics.shared
+    @AppStorage(PresencePreferenceKeys.interval) private var updateInterval = 4.0
     @StateObject private var asset = AssetInspector()
     @Environment(\.scenePhase) private var scenePhase
     let nowPlaying: NowPlayingData
     let isPlaying: Bool
+    let applicationConfiguration: DiscordApplicationConfiguration
     let refreshPresence: () -> Void
     @State private var search = ""
     @State private var copied = false
@@ -44,6 +47,12 @@ struct DiagnosticsView: View {
 
     private var report: String {
         diagnostics.report(authenticated: discord.isAuthenticated, ready: discord.isReady, playing: isPlaying)
+            + "\nApplication: \(applicationConfiguration.useCustom ? "custom" : "default")"
+            + "\nRequested activity: \(diagnostics.requestedActivityType)"
+            + "\nMusicKit authorization: \(String(describing: MusicAuthorization.currentStatus))"
+            + "\nMusicKit issue: \(diagnostics.musicKitIssue)"
+            + "\nAuthentication recovery: \(diagnostics.authenticationRecovery)"
+            + "\nDiscord error: \(IRPCRedaction.sanitize(discord.errorMessage ?? "none"))"
             + "\nApp state: \(scenePhase == .active ? "active" : (scenePhase == .background ? "background" : "inactive"))"
             + "\n\nDiagnostic tests:\n" + testResults.joined(separator: "\n")
             + "\nArtwork: \(asset.status), \(asset.response), \(asset.dimensions), \(asset.cache), \(asset.failure)"
@@ -67,9 +76,14 @@ struct DiagnosticsView: View {
                 LabeledContent("Authenticated", value: discord.isAuthenticated ? "Yes" : "No")
                 LabeledContent("Ready", value: discord.isReady ? "Yes" : "No")
                 LabeledContent("SDK status", value: diagnostics.sdkStatus)
-                LabeledContent("Application ID", value: "1370062110272520313")
+                LabeledContent("Application", value: applicationConfiguration.useCustom ? "Custom" : "iRPC default")
+                LabeledContent("Application ID", value: String(applicationConfiguration.activeApplicationID))
+                LabeledContent("Authentication recovery", value: diagnostics.authenticationRecovery)
+                if let error = discord.errorMessage { Text(IRPCRedaction.sanitize(error)).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+                LabeledContent("MusicKit authorization", value: String(describing: MusicAuthorization.currentStatus))
                 LabeledContent("Requested scopes", value: "SDK default presence scopes")
                 LabeledContent("Presence enabled", value: discord.isRunning ? "Yes" : "No")
+                LabeledContent("Requested activity", value: diagnostics.requestedActivityType)
                 LabeledContent("App state", value: scenePhase == .active ? "Active" : (scenePhase == .background ? "Background" : "Inactive"))
                 LabeledContent("App", value: "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")")
                 LabeledContent("iOS", value: UIDevice.current.systemVersion)
@@ -97,6 +111,8 @@ struct DiagnosticsView: View {
                 LabeledContent("Scheduled retry", value: diagnostics.retryAt.map { $0.formatted() } ?? "None recorded")
             }
             Section("Artwork inspector") {
+                LabeledContent("Presence artwork", value: diagnostics.artworkSource)
+                LabeledContent("MusicKit issue", value: diagnostics.musicKitIssue)
                 LabeledContent("Source", value: asset.source)
                 LabeledContent("URL", value: asset.displayURL).textSelection(.enabled)
                 LabeledContent("Status", value: asset.status)
@@ -201,10 +217,11 @@ struct DiagnosticsView: View {
             }
             let listening = name == "Listening activity"
             let expected = listening ? "Listening" : "Playing"
-            let oldID = diagnostics.lastPresenceResult?.id
+            var oldID = diagnostics.lastPresenceResult?.id
             let diagnosticID = "irpc-diagnostic-\(expected)-\(UUID().uuidString)"
             let wasRunning = discord.isRunning
-            diagnostics.testUntil = Date().addingTimeInterval(20)
+            let timeout = max(20, min(60, updateInterval.isFinite ? updateInterval : 4) * 3 + 15)
+            diagnostics.testUntil = Date().addingTimeInterval(timeout)
             discord.setDiagnosticListening(listening)
             discord.setDiagnosticImagesEnabled(name == "Discord asset resolution")
             diagnostics.capture(title: "Testing iRPC", artist: "iRPC", duration: 0, position: 0, hasArtwork: name == "Discord asset resolution", activityType: expected, musicLogo: name == "Discord asset resolution")
@@ -216,13 +233,17 @@ struct DiagnosticsView: View {
                 discord.setDiagnosticImagesEnabled(true)
                 if wasRunning { refreshPresence() } else { discord.stopPresenceUpdates() }
             }
-            for _ in 0..<80 {
+            for _ in 0..<Int(timeout * 4) {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if let outcome = diagnostics.lastPresenceResult, outcome.id != oldID, outcome.type == expected, outcome.diagnosticID == diagnosticID {
-                    return outcome.success ? "SDK accepted \(expected); Discord rendering and image proxy are not confirmed" : "SDK rejected: \(outcome.message)"
+                    oldID = outcome.id
+                    if outcome.success { return "SDK accepted \(expected); Discord rendering and image proxy are not confirmed" }
+                    let error = outcome.message.lowercased()
+                    if error.contains("validation") && (error.contains("image") || error.contains("asset")) { continue }
+                    return "SDK rejected: \(outcome.message)"
                 }
             }
-            return "No matching SDK callback within 20 seconds"
+            return "No matching SDK callback within \(Int(timeout)) seconds"
         default: return "Unknown test"
         }
     }

@@ -26,7 +26,9 @@ struct ContentView: View {
     @State private var isAuthenticating = false
     @State private var userEnabledRPC = false
     @State private var showRPCToggle = false
-    @StateObject private var discord = DiscordManager(applicationId: 1_370_062_110_272_520_313)
+    @StateObject private var discordSession = DiscordSession()
+    @State private var applicationConfiguration = DiscordApplicationConfiguration.load()
+    private var discord: DiscordManager { discordSession.manager }
     private let manager = NowPlayingManager.shared
     @State private var lastUpdateTime: TimeInterval = 0
     private let updateInterval: TimeInterval = 1
@@ -46,11 +48,21 @@ struct ContentView: View {
     @AppStorage(PresencePreferenceKeys.paused) private var showPausedPresence = true
     @AppStorage(PresencePreferenceKeys.appleButton) private var showAppleButton = true
     @AppStorage(PresencePreferenceKeys.irpcButton) private var showIRPCButton = true
+    @AppStorage(PresencePreferenceKeys.showTitle) private var showTitle = true
+    @AppStorage(PresencePreferenceKeys.showArtist) private var showArtist = true
+    @AppStorage(PresencePreferenceKeys.showAlbum) private var showAlbum = false
+    @AppStorage(PresencePreferenceKeys.activityText) private var activityText = ""
+    @AppStorage(PresencePreferenceKeys.largeText) private var largeText = ""
+    @AppStorage(PresencePreferenceKeys.smallText) private var smallText = ""
+    @AppStorage(PresencePreferenceKeys.listening) private var requestListening = false
+    @AppStorage(PresencePreferenceKeys.interval) private var updateIntervalPreference = 4.0
 
     private var presencePreferences: PresencePreferences {
         PresencePreferences(headerSong: headerSong, albumArtwork: showAlbumArtwork,
             musicLogo: showMusicLogo, timestamps: showTimestamps, showPaused: showPausedPresence,
-            appleButton: showAppleButton, irpcButton: showIRPCButton)
+            appleButton: showAppleButton, irpcButton: showIRPCButton, showTitle: showTitle,
+            showArtist: showArtist, showAlbum: showAlbum, activityText: activityText,
+            largeText: largeText, smallText: smallText, listening: requestListening, interval: updateIntervalPreference)
     }
 
     private func songURL(for playback: NowPlayingData) -> URL? {
@@ -201,10 +213,13 @@ struct ContentView: View {
                             isPlaying: manager.isPlaying,
                             isPaused: SystemMusicPlayer.shared.state.playbackStatus == .paused,
                             songURL: songURL(for: nowPlaying),
+                            applicationConfiguration: applicationConfiguration,
+                            applyApplicationConfiguration: applyApplicationConfiguration,
                             refreshPresence: {
                                 Task { await updateNowPlaying(); discord.requestPresenceRefresh() }
                             }
                         )
+                        .id(discordSession.applicationID)
                     } label: {
                         Label("Discord Settings", systemImage: "gear")
                     }
@@ -236,10 +251,12 @@ struct ContentView: View {
                 discord.setModelContext(modelContext)
             }
 
-            let hasExistingToken = await checkExistingToken()
+            let hasExistingToken = discord.hasStoredToken()
             if hasExistingToken {
                 isAuthenticating = true
                 await discord.setupWithExistingToken()
+            } else {
+                Diagnostics.shared.authenticationRecovery = "Connect Discord to authorize this application"
             }
             isLoading = false
         }
@@ -302,6 +319,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("IRPCArtworkCacheCleared"))) { _ in
             artworkLookupTask?.cancel()
+            discord.clearRejectedImages()
             artworkLookupTask = nil
             artworkLookupKey = ""
             artworkRetryAt = nil
@@ -310,7 +328,10 @@ struct ContentView: View {
         }
         .onReceive(discord.objectWillChange) { _ in
             // Published properties emit before mutation; read them on the next run loop.
-            DispatchQueue.main.async { updateTrackedDiscordState() }
+            DispatchQueue.main.async {
+                updateTrackedDiscordState()
+                if discord.errorMessage != nil && !discord.isAuthorizing { isAuthenticating = false }
+            }
         }
         .onChange(of: discord.isReady) { _, ready in
             if ready { isAuthenticating = false }
@@ -550,8 +571,10 @@ struct ContentView: View {
             }
             let candidateArtwork = nativeArtwork
             artworkLookupTask = Task { @MainActor in
-                let url = await ArtworkLookup.shared.validatedURL(native: candidateArtwork, title: playback.title, artist: playback.artist)
+                let resolution = await ArtworkLookup.shared.resolvedArtwork(native: candidateArtwork, title: playback.title, artist: playback.artist)
                 guard !Task.isCancelled, artworkLookupKey == key else { return }
+                let url = resolution.url
+                Diagnostics.shared.artworkSource = resolution.source
                 resolvedArtworkURL = url
                 if url == nil {
                     artworkRetryAt = Date().addingTimeInterval(120)
@@ -573,13 +596,32 @@ struct ContentView: View {
         if let until = Diagnostics.shared.testUntil, until > Date() { return }
         let currentKey = playback.id + "|" + playback.title + "|" + playback.artist
         let discordArtwork = showAlbumArtwork && currentKey == artworkLookupKey ? resolvedArtworkURL : nil
+        discord.setImageConfiguration(
+            large: showAlbumArtwork && applicationConfiguration.useCustom ? applicationConfiguration.largeImage : "",
+            small: applicationConfiguration.useCustom ? applicationConfiguration.smallImage : "",
+            fallback: showAlbumArtwork ? applicationConfiguration.fallbackImage : "")
+        discord.setApplicationDisplayName(applicationConfiguration.useCustom ? applicationConfiguration.applicationName : "")
+        discord.setPresenceExtras(showTitle: showTitle, showArtist: showArtist, showAlbum: showAlbum,
+            album: playback.album ?? "", activityText: activityText, largeText: largeText, smallText: smallText,
+            listening: requestListening, interval: updateIntervalPreference)
+        if showAlbumArtwork && applicationConfiguration.useCustom && !applicationConfiguration.largeImage.isEmpty {
+            if Diagnostics.shared.artworkSource != "Configured custom image" { Diagnostics.shared.artworkSource = "Configured custom image" }
+        } else if showAlbumArtwork && discordArtwork == nil && !applicationConfiguration.fallbackImage.isEmpty {
+            if Diagnostics.shared.artworkSource != "Configured fallback image" { Diagnostics.shared.artworkSource = "Configured fallback image" }
+        }
         discord.setPresencePresentation(headerSong: headerSong, logo: showMusicLogo,
             timestamps: showTimestamps, appleButton: showAppleButton, irpcButton: showIRPCButton,
             songURL: songURL(for: playback), paused: paused)
+        let requestedType = requestListening ? "Listening" : "Playing"
+        if Diagnostics.shared.requestedActivityType != requestedType { Diagnostics.shared.requestedActivityType = requestedType }
+        let hasLargeCandidate = discordArtwork != nil || (showAlbumArtwork &&
+            ((applicationConfiguration.useCustom && !applicationConfiguration.largeImage.isEmpty) || !applicationConfiguration.fallbackImage.isEmpty))
         Diagnostics.shared.capture(title: playback.title, artist: playback.artist, duration: playback.duration,
-            position: playback.playbackTime, hasArtwork: discordArtwork != nil, paused: paused,
-            headerSong: headerSong, timestamps: showTimestamps, musicLogo: showMusicLogo,
-            appleButton: showAppleButton && songURL(for: playback) != nil, irpcButton: showIRPCButton)
+            position: playback.playbackTime, hasArtwork: hasLargeCandidate, activityType: requestListening ? "Listening (requested)" : "Playing", paused: paused,
+            headerSong: headerSong, timestamps: showTimestamps, musicLogo: showMusicLogo && applicationConfiguration.useCustom && !applicationConfiguration.smallImage.isEmpty,
+            appleButton: showAppleButton && songURL(for: playback) != nil, irpcButton: showIRPCButton,
+            customName: applicationConfiguration.useCustom && !applicationConfiguration.applicationName.isEmpty,
+            showTitle: showTitle, showArtist: showArtist, showAlbum: showAlbum, hasCustomText: !activityText.isEmpty)
         discord.updateCurrentPlayback(
             id: playback.id,
             title: playback.title,
@@ -644,24 +686,19 @@ struct ContentView: View {
         Diagnostics.shared.log(isAuthorized ? .info : .warning, isAuthorized ? "Music access authorized" : "Music access unavailable")
     }
 
-    private func checkExistingToken() async -> Bool {
-        var descriptor = FetchDescriptor<DiscordToken>(
-            sortBy: [SortDescriptor(\DiscordToken.expiresAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = 1
-
-        do {
-            if let token = try modelContext.fetch(descriptor).first {
-                _ = token
-                return true
-            }
-            print("ℹ️ No existing token found")
-            return false
-        } catch {
-            print("❌ Failed to check for existing token: \(error)")
-            return false
+    private func applyApplicationConfiguration(_ configuration: DiscordApplicationConfiguration) {
+        applicationConfiguration = configuration
+        if let next = discordSession.switchApplication(to: configuration.activeApplicationID, context: modelContext) {
+            isAuthenticating = false
+            if userEnabledRPC { next.startPresenceUpdates() }
+            updateTrackedDiscordState()
+            if next.hasStoredToken() { Task { await next.setupWithExistingToken() } }
+            else { Diagnostics.shared.authenticationRecovery = "Connect Discord to authorize this application" }
+        } else if userEnabledRPC {
+            Task { await updateNowPlaying() }
         }
     }
+
 }
 
 extension View {

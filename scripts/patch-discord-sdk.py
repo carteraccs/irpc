@@ -576,5 +576,419 @@ replace("""\tpublic func requestPresenceRefresh() {
 \t\tpublishIfNeeded()
 \t}""")
 
+
+# No asset key is assumed to exist. Recover image-specific validation errors
+# by excluding the offending reference and retrying through the normal throttle.
+replace("\tprivate var presentationHeaderSong = false", """\tprivate var configuredLargeImage = \"\"
+\tprivate var configuredSmallImage = \"\"
+\tprivate var configuredFallbackImage = \"\"
+\tprivate var rejectedLargeImages: Set<String> = []
+\tprivate var rejectedSmallImages: Set<String> = []
+\tprivate var presentationHeaderSong = false""")
+replace("\tpublic func setPresencePresentation(headerSong: Bool", """\tpublic func setImageConfiguration(large: String, small: String, fallback: String) {
+\t\tlet large = IRPCPresencePolicy.imageReference(large) ?? \"\"
+\t\tlet small = IRPCPresencePolicy.imageReference(small) ?? \"\"
+\t\tlet fallback = IRPCPresencePolicy.imageReference(fallback) ?? \"\"
+\t\tguard large != configuredLargeImage || small != configuredSmallImage || fallback != configuredFallbackImage else { return }
+\t\tconfiguredLargeImage = large
+\t\tconfiguredSmallImage = small
+\t\tconfiguredFallbackImage = fallback
+\t\trejectedLargeImages.removeAll()
+\t\trejectedSmallImages.removeAll()
+\t\tblockedAfterFailure = false
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func setPresencePresentation(headerSong: Bool""")
+replace("\t\tlet buttonBuffers: [UnsafeMutablePointer<UInt8>]\n", "\t\tlet buttonBuffers: [UnsafeMutablePointer<UInt8>]\n\t\tlet sentLarge: String?\n\t\tlet sentSmall: String?\n")
+replace("\t\t\t\tlet diagnosticID = context.diagnosticID\n", "\t\t\t\tlet diagnosticID = context.diagnosticID\n\t\t\t\tlet sentLarge = context.sentLarge\n\t\t\t\tlet sentSmall = context.sentSmall\n")
+replace("retryAfter: retryAfter, generation: generation)", "retryAfter: retryAfter, generation: generation, errorType: type, description: safeDescription, sentLarge: sentLarge, sentSmall: sentSmall)")
+replace("\tprivate func presenceCompleted(success: Bool, retryable: Bool, retryAfter: TimeInterval, generation: Int) {", "\tprivate func presenceCompleted(success: Bool, retryable: Bool, retryAfter: TimeInterval, generation: Int, errorType: Int, description: String, sentLarge: String?, sentSmall: String?) {")
+replace("\t\tinFlight = false\n\t\tif success {", """\t\tinFlight = false
+\t\tif !success {
+\t\t\tlet recovery = IRPCPresencePolicy.imageRecovery(errorType: errorType, description: description,
+\t\t\t\thasLarge: sentLarge != nil, hasSmall: sentSmall != nil)
+\t\t\tif recovery != .none {
+\t\t\t\tif (recovery == .large || recovery == .both), let value = sentLarge { rejectedLargeImages.insert(value) }
+\t\t\t\tif (recovery == .small || recovery == .both), let value = sentSmall { rejectedSmallImages.insert(value) }
+\t\t\t\tblockedAfterFailure = false
+\t\t\t\tlastTitle = \"\"
+\t\t\t\tlet delay = max(0, 4 - (ProcessInfo.processInfo.systemUptime - lastSentAt))
+\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\tuserInfo: [\"event\": \"retry\", \"delay\": delay])
+\t\t\t\tpublishIfNeeded()
+\t\t\t\treturn
+\t\t\t}
+\t\t}
+\t\tif success {""")
+a = find_required("\t\t// Use resolved artwork without waiting on the catalog.")
+b = find_required("\n\t\t// Add assets to activity", a)
+source = source[:a] + """\t\t// Prefer a configured large image, then current artwork, then fallback.
+\t\tlet candidates = [IRPCPresencePolicy.imageReference(configuredLargeImage),
+\t\t\tartworkURL.flatMap { validateAssetURL($0) ? $0.absoluteString : nil },
+\t\t\tIRPCPresencePolicy.imageReference(configuredFallbackImage)]
+\t\tlet sentLarge = candidates.compactMap { $0 }.first { !rejectedLargeImages.contains($0) }
+\t\tlet smallCandidate = diagnosticImagesEnabled && presentationLogo ? IRPCPresencePolicy.imageReference(configuredSmallImage) : nil
+\t\tlet sentSmall = smallCandidate.flatMap { rejectedSmallImages.contains($0) ? nil : $0 }
+\t\tif let value = sentLarge {
+\t\t\tvar large = makeDiscordString(from: value)
+\t\t\tvar hover = makeDiscordString(from: IRPCPresencePolicy.activityText(\"\\(title) by \\(artist)\", minimumBytes: 2))
+\t\t\tartworkPtr = large.ptr
+\t\t\thoverPtr = hover.ptr
+\t\t\tDiscord_ActivityAssets_SetLargeImage(&assets, &large)
+\t\t\tDiscord_ActivityAssets_SetLargeText(&assets, &hover)
+\t\t}
+\t\tif let value = sentSmall {
+\t\t\tvar small = makeDiscordString(from: value)
+\t\t\tartistPtr = small.ptr
+\t\t\tDiscord_ActivityAssets_SetSmallImage(&assets, &small)
+\t\t}
+""" + source[b:]
+replace("\t\t\tbuttonBuffers: buttonBuffers\n", "\t\t\tbuttonBuffers: buttonBuffers,\n\t\t\tsentLarge: sentLarge,\n\t\t\tsentSmall: sentSmall\n")
+
+
+# Scope persisted OAuth tokens without changing the existing SwiftData schema.
+replace("\tprivate var applicationId: UInt64", "\tprivate var isShutDown = false\n\tprivate var requiresReauthorization = false\n\tprivate var applicationId: UInt64")
+replace("\tprivate func loadExistingToken() -> DiscordToken? {", """\tpublic func hasStoredToken() -> Bool { loadExistingToken() != nil }
+
+\tprivate func tokenMatchesApplication(_ token: DiscordToken) -> Bool {
+\t\tIRPCPresencePolicy.tokenBelongs(tokenID: token.tokenId, applicationID: applicationId)
+\t}
+
+\tprivate func loadExistingToken() -> DiscordToken? {""")
+replace("\t\tdescriptor.fetchLimit = 1\n\n\t\tdo {\n\t\t\tlet tokens = try context.fetch(descriptor)", "\t\tdo {\n\t\t\tlet tokens = try context.fetch(descriptor)")
+replace("\t\t\treturn tokens.first\n", "\t\t\treturn tokens.first(where: tokenMatchesApplication)\n")
+replace("\t\t\t\tfor token in existingTokens {\n\t\t\t\t\tprint", "\t\t\t\tfor token in existingTokens where tokenMatchesApplication(token) {\n\t\t\t\t\tprint")
+replace("\t\t\t\t// Save new token\n\t\t\t\tcontext.insert(token)", "\t\t\t\ttoken.tokenId = \"app:\\(applicationId):\\(UUID().uuidString)\"\n\t\t\t\t// Save new token\n\t\t\t\tcontext.insert(token)")
+replace("\t\t\tguard let context = modelContext else {\n\t\t\t\tprint(\"❌ No ModelContext available\")", "\t\t\tguard !isShutDown, let context = modelContext else {\n\t\t\t\tprint(\"❌ No ModelContext available\")")
+replace("\tpublic func authorize() {\n\t\tguard let client", "\tpublic func authorize() {\n\t\tguard !isShutDown else { return }\n\t\trequiresReauthorization = false\n\t\tguard let client")
+replace("\t\tguard IRPCPresencePolicy.shouldReconnect(pending:", "\t\tguard !isShutDown && !requiresReauthorization else { return }\n\t\tguard IRPCPresencePolicy.shouldReconnect(pending:")
+replace("\tpublic func setupWithExistingToken() async {\n\t\tawait MainActor.run {", "\tpublic func setupWithExistingToken() async {\n\t\tawait MainActor.run {\n\t\t\tguard !isShutDown && !requiresReauthorization else { return }")
+# A replaced status callback releases its retained context. Guard delayed work.
+replace("\t\tDiscord_Client_SetStatusChangedCallback(client, statusCallback, nil, userDataPtr)", """\t\tlet releaseStatus: Discord_FreeFn = { pointer in
+\t\t\tif let pointer = pointer { Unmanaged<DiscordManager>.fromOpaque(pointer).release() }
+\t\t}
+\t\tDiscord_Client_SetStatusChangedCallback(client, statusCallback, releaseStatus, userDataPtr)""")
+replace("\t\tTask { @MainActor in\n\t\t\tmanager.sdkReconnectInProgress", "\t\tTask { @MainActor in\n\t\t\tguard !manager.isShutDown else { return }\n\t\t\tmanager.sdkReconnectInProgress")
+replace("\t\t\t\tTask { @MainActor in\n\t\t\t\t\tNotificationCenter.default.post", "\t\t\t\tTask { @MainActor in\n\t\t\t\t\tguard !manager.isShutDown else { return }\n\t\t\t\t\tNotificationCenter.default.post")
+# Reject permanent refresh failures rather than repeatedly reconnecting an expired session.
+replace("\tprivate let tokenCallback: Discord_Client_TokenExchangeCallback = {\n\t\tresult, token, refreshToken, tokenType, expiresIn, scope, userData in\n\t\tlet manager = Unmanaged<DiscordManager>.fromOpaque(userData!).takeUnretainedValue()", """\tprivate let tokenCallback: Discord_Client_TokenExchangeCallback = {
+\t\tresult, token, refreshToken, tokenType, expiresIn, scope, userData in
+\t\tlet manager = Unmanaged<DiscordManager>.fromOpaque(userData!).takeUnretainedValue()
+\t\tlet success = result.map { Discord_ClientResult_Successful($0) } ?? false
+\t\tlet retryable = result.map { Discord_ClientResult_Retryable($0) } ?? true
+\t\tguard success else {
+\t\t\tTask { @MainActor in
+\t\t\t\tguard !manager.isShutDown else { return }
+\t\t\t\tmanager.requiresReauthorization = !retryable
+\t\t\t\tmanager.handleError(retryable ? \"Discord token refresh failed; retrying connection.\" : \"Discord session expired. Connect the account again.\")
+\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": !retryable])
+\t\t\t\tif retryable { DispatchQueue.main.async { manager.scheduleReconnect() } }
+\t\t\t}
+\t\t\treturn
+\t\t}""")
+# Stop the old client before installing another, including reconnect work.
+start = find_required("\t/// Call this method to manually release resources")
+end = find_required("\n\tdeinit {", start)
+source = source[:start] + """\t/// Disconnect this client and cancel pending reconnect/presence work.
+\tpublic func shutdown() {
+\t\tguard !isShutDown else { return }
+\t\tisShutDown = true
+\t\tisRunning = false
+\t\tpresenceGeneration += 1
+\t\tthrottleWork?.cancel()
+\t\tretryWork?.cancel()
+\t\treconnectWork?.cancel()
+\t\tupdateTimer?.invalidate()
+\t\tcurrentPlaybackInfo = nil
+\t\tclearRichPresence()
+\t\tif let client = getClient() {
+\t\t\tDiscord_Client_SetStatusChangedCallback(client, nil, nil, nil)
+\t\t\tDiscord_Client_Disconnect(client)
+\t\t}
+\t\tisReady = false
+\t\tisAuthenticated = false
+\t}
+""" + source[end:]
+start = find_required("\t\t\t// Clear presence without callback")
+end = find_required("\t\t\tDiscord_Client_Drop(clientToCleanup)", start)
+source = source[:start] + source[end:]
+
+
+# Consume SDK token update results before connecting, and release callback
+# contexts when the SDK finishes each one-shot authentication operation.
+replace("\tpublic init(applicationId: UInt64) {", """\tprivate static let releaseManager: Discord_FreeFn = { pointer in
+\t\tif let pointer = pointer { Unmanaged<DiscordManager>.fromOpaque(pointer).release() }
+\t}
+
+\tprivate static let tokenUpdateCallback: Discord_Client_UpdateTokenCallback = { result, userData in
+\t\tguard let userData = userData else { return }
+\t\tlet manager = Unmanaged<DiscordManager>.fromOpaque(userData).takeUnretainedValue()
+\t\tlet success = result.map { Discord_ClientResult_Successful($0) } ?? false
+\t\tlet retryable = result.map { Discord_ClientResult_Retryable($0) } ?? true
+\t\tTask { @MainActor in
+\t\t\tguard !manager.isShutDown else { return }
+\t\t\tif success {
+\t\t\t\tDiscord_Client_Connect(manager.getClient())
+\t\t\t} else {
+\t\t\t\tmanager.requiresReauthorization = !retryable
+\t\t\t\tmanager.handleError(retryable ? \"Discord session update failed; retrying.\" : \"Discord session is invalid. Connect the account again.\")
+\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": !retryable])
+\t\t\t\tif retryable { DispatchQueue.main.async { manager.scheduleReconnect() } }
+\t\t\t}
+\t\t}
+\t}
+
+\tpublic init(applicationId: UInt64) {""")
+# Replace the three original callbacks, but not the authorization callback.
+import re
+pattern = r'\{ result, userData in\s*(?:print\([^\n]*\)\s*)?let manager = Unmanaged<DiscordManager>\.fromOpaque\(userData!\)\s*\.takeUnretainedValue\(\)\s*(?:print\([^\n]*\)\s*)?Discord_Client_Connect\(manager\.getClient\(\)\)\s*\},\s*nil,\s*(Unmanaged\.passRetained\((?:self|manager)\)\.toOpaque\(\))'
+source, count = re.subn(pattern, r'Self.tokenUpdateCallback,\n\t\t\t\t\tSelf.releaseManager,\n\t\t\t\t\t\1', source)
+if count != 3:
+    raise SystemExit(f"Unexpected Discord token update callback count: {count}")
+replace("Discord_Client_Authorize(client, &args, self.authCallback, nil, userDataPtr)", "Discord_Client_Authorize(client, &args, self.authCallback, Self.releaseManager, userDataPtr)")
+replace("\t\t\ttokenCallback,\n\t\t\tnil,\n\t\t\tUnmanaged.passRetained(self).toOpaque()", "\t\t\ttokenCallback,\n\t\t\tSelf.releaseManager,\n\t\t\tUnmanaged.passRetained(self).toOpaque()")
+replace("\t\t\ttokenCallback,\n\t\t\tnil,\n\t\t\tUnmanaged.passRetained(manager).toOpaque()", "\t\t\ttokenCallback,\n\t\t\tSelf.releaseManager,\n\t\t\tUnmanaged.passRetained(manager).toOpaque()")
+replace("\t\t\tprint(\"⚠️ No valid refresh token available\")\n\t\t\treturn", """\t\t\trequiresReauthorization = true
+\t\t\thandleError(\"Discord session expired. Connect the account again.\")
+\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": true])
+\t\t\treturn""")
+# Bound rejected-reference caches for long sessions.
+replace("\t\t\t\tif (recovery == .large || recovery == .both), let value = sentLarge", "\t\t\t\tif rejectedLargeImages.count >= 256 { rejectedLargeImages.removeFirst() }\n\t\t\t\tif rejectedSmallImages.count >= 256 { rejectedSmallImages.removeFirst() }\n\t\t\t\tif (recovery == .large || recovery == .both), let value = sentLarge")
+
+source = source.replace("Self.tokenUpdateCallback", "DiscordManager.tokenUpdateCallback")
+source = source.replace("Self.releaseManager", "DiscordManager.releaseManager")
+
+
+# Optional name is submitted via the SDK; this older SDK may replace it.
+replace("\tprivate var configuredLargeImage = \"\"", "\tprivate var configuredApplicationName = \"\"\n\tprivate var configuredLargeImage = \"\"")
+replace("\tpublic func setImageConfiguration(large: String", """\tpublic func setApplicationDisplayName(_ name: String) {
+\t\tlet value = IRPCPresencePolicy.activityText(name, maximumBytes: 128)
+\t\tguard value != configuredApplicationName else { return }
+\t\tconfiguredApplicationName = value
+\t\tblockedAfterFailure = false
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func setImageConfiguration(large: String""")
+replace('let displayName = IRPCPresencePolicy.activityText(presentationHeaderSong ? title : artist, minimumBytes: 2)', 'let displayName = IRPCPresencePolicy.activityText(configuredApplicationName.isEmpty ? (presentationHeaderSong ? title : artist) : configuredApplicationName, minimumBytes: 2)')
+
+
+# Additional user-selected activity fields and a configurable, bounded send interval.
+replace("\tprivate var configuredApplicationName = \"\"", """\tprivate var showTitle = true
+\tprivate var showArtist = true
+\tprivate var showAlbum = false
+\tprivate var albumName = \"\"
+\tprivate var customActivityText = \"\"
+\tprivate var customLargeText = \"\"
+\tprivate var customSmallText = \"\"
+\tprivate var presentationListening = false
+\tprivate var listeningUnsupported = false
+\tprivate var configuredInterval: TimeInterval = 4
+\tprivate var configuredApplicationName = \"\"""")
+replace("\tpublic func setApplicationDisplayName(_ name: String) {", """\tpublic func setPresenceExtras(showTitle: Bool, showArtist: Bool, showAlbum: Bool, album: String,
+\t\tactivityText: String, largeText: String, smallText: String, listening: Bool, interval: Double) {
+\t\tlet safeInterval = interval.isFinite ? min(60, max(4, interval)) : 4
+\t\tlet album = IRPCPresencePolicy.activityText(album)
+\t\tlet activityText = IRPCPresencePolicy.activityText(activityText)
+\t\tlet largeText = IRPCPresencePolicy.activityText(largeText)
+\t\tlet smallText = IRPCPresencePolicy.activityText(smallText)
+\t\tguard showTitle != self.showTitle || showArtist != self.showArtist || showAlbum != self.showAlbum ||
+\t\t\talbum != albumName || activityText != customActivityText || largeText != customLargeText ||
+\t\t\tsmallText != customSmallText || listening != presentationListening || safeInterval != configuredInterval else { return }
+\t\tif listening != presentationListening { listeningUnsupported = false }
+\t\tself.showTitle = showTitle
+\t\tself.showArtist = showArtist
+\t\tself.showAlbum = showAlbum
+\t\talbumName = album
+\t\tcustomActivityText = activityText
+\t\tcustomLargeText = largeText
+\t\tcustomSmallText = smallText
+\t\tpresentationListening = listening
+\t\tconfiguredInterval = safeInterval
+\t\tblockedAfterFailure = false
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func setApplicationDisplayName(_ name: String) {""")
+replace("previousPosition: lastCurrentTime, position: position, paused: presentationPaused)", "previousPosition: lastCurrentTime, position: position, paused: presentationPaused, minimumInterval: configuredInterval)")
+replace("let delay = max(0.05, 4 - max(0, now - lastSentAt))", "let delay = max(0.05, configuredInterval - max(0, now - lastSentAt))")
+replace("let delay = max(0, 4 - (ProcessInfo.processInfo.systemUptime - lastSentAt))", "let delay = max(0, configuredInterval - (ProcessInfo.processInfo.systemUptime - lastSentAt))")
+replace("\t\tDiscord_Activity_SetType(&activity, diagnosticListening ? Discord_ActivityTypes_Listening : Discord_ActivityTypes_Playing)", """\t\tlet effectiveListening = diagnosticListening || (!id.hasPrefix(\"irpc-diagnostic-\") && presentationListening && !listeningUnsupported)
+\t\tDiscord_Activity_SetType(&activity, effectiveListening ? Discord_ActivityTypes_Listening : Discord_ActivityTypes_Playing)""")
+replace("activityType: diagnosticListening ? \"Listening\" : \"Playing\",", "activityType: effectiveListening ? \"Listening\" : \"Playing\",")
+replace("\t\tlet safeTitle = IRPCPresencePolicy.activityText(title, minimumBytes: 2)", """\t\tlet detailParts = [customActivityText, showTitle ? title : \"\"].filter { !$0.isEmpty }
+\t\tlet safeTitle = IRPCPresencePolicy.activityText(detailParts.isEmpty ? \"Apple Music\" : detailParts.joined(separator: \" · \"), minimumBytes: 2)""")
+replace("\t\tlet safeState = IRPCPresencePolicy.activityText(presentationPaused ? \"Paused · \\(artist)\" : artist, minimumBytes: 2)", """\t\tlet stateParts = [showArtist ? artist : \"\", showAlbum ? albumName : \"\"].filter { !$0.isEmpty }
+\t\tlet displayState = stateParts.isEmpty ? \"Apple Music\" : stateParts.joined(separator: \" · \")
+\t\tlet safeState = IRPCPresencePolicy.activityText(presentationPaused ? IRPCPresencePolicy.pausedState(artist: displayState, position: currentTime, duration: duration, showTime: presentationTimestamps) : displayState, minimumBytes: 2)""")
+replace("IRPCPresencePolicy.activityText(\"\\(title) by \\(artist)\", minimumBytes: 2)", "IRPCPresencePolicy.activityText(customLargeText.isEmpty ? \"\\(title) by \\(artist)\" : customLargeText, minimumBytes: 2)")
+replace("\t\tlet sentSmall: String?\n", "\t\tlet sentSmall: String?\n\t\tlet smallTextPtr: UnsafeMutablePointer<UInt8>?\n\t\tlet privateAlbum: String\n\t\tlet privateCustomText: String\n")
+replace("\t\t\t\t\tcontext.artistPtr?.deallocate()", "\t\t\t\t\tcontext.artistPtr?.deallocate()\n\t\t\t\t\tcontext.smallTextPtr?.deallocate()")
+replace("\t\tvar artistPtr: UnsafeMutablePointer<UInt8>?\n", "\t\tvar artistPtr: UnsafeMutablePointer<UInt8>?\n\t\tvar smallTextPtr: UnsafeMutablePointer<UInt8>?\n")
+replace("\t\t\tDiscord_ActivityAssets_SetSmallImage(&assets, &small)\n\t\t}", """\t\t\tDiscord_ActivityAssets_SetSmallImage(&assets, &small)
+\t\t\tif !customSmallText.isEmpty {
+\t\t\t\tvar text = makeDiscordString(from: IRPCPresencePolicy.activityText(customSmallText, minimumBytes: 2))
+\t\t\t\tsmallTextPtr = text.ptr
+\t\t\t\tDiscord_ActivityAssets_SetSmallText(&assets, &text)
+\t\t\t}
+\t\t}""")
+replace("\t\t\tsentSmall: sentSmall\n", "\t\t\tsentSmall: sentSmall,\n\t\t\tsmallTextPtr: smallTextPtr,\n\t\t\tprivateAlbum: albumName,\n\t\t\tprivateCustomText: customActivityText\n")
+replace("\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))", """\t\t\t\tif !context.privateAlbum.isEmpty { description = description.replacingOccurrences(of: context.privateAlbum, with: \"[album]\") }
+\t\t\t\tif !context.privateCustomText.isEmpty { description = description.replacingOccurrences(of: context.privateCustomText, with: \"[text]\") }
+\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))""")
+replace("generation: generation, errorType: type, description: safeDescription, sentLarge: sentLarge, sentSmall: sentSmall)", "generation: generation, errorType: type, description: safeDescription, sentLarge: sentLarge, sentSmall: sentSmall, diagnosticID: diagnosticID)")
+replace("generation: Int, errorType: Int, description: String, sentLarge: String?, sentSmall: String?) {", "generation: Int, errorType: Int, description: String, sentLarge: String?, sentSmall: String?, diagnosticID: String) {")
+replace("\t\tif !success {\n\t\t\tlet recovery", """\t\tif !success && errorType == 6 && diagnosticID.isEmpty && presentationListening && !listeningUnsupported && description.lowercased().contains(\"activity type\") {
+\t\t\tlisteningUnsupported = true
+\t\t\tblockedAfterFailure = false
+\t\t\tlastTitle = \"\"
+\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil, userInfo: [\"event\": \"activityFallback\"])
+\t\t\tpublishIfNeeded()
+\t\t\treturn
+\t\t}
+\t\tif !success {
+\t\t\tlet recovery""")
+
+
+# Cache invalidation and tested image-selection/authentication policies.
+replace("\tpublic func setImageConfiguration(large: String", """\tpublic func clearRejectedImages() {
+\t\trejectedLargeImages.removeAll()
+\t\trejectedSmallImages.removeAll()
+\t\tblockedAfterFailure = false
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func setImageConfiguration(large: String""")
+replace("\t\tlet sentLarge = candidates.compactMap { $0 }.first { !rejectedLargeImages.contains($0) }", "\t\tlet sentLarge = IRPCPresencePolicy.imageCandidate(custom: candidates[0], album: candidates[1], fallback: candidates[2], rejected: rejectedLargeImages)")
+source = source.replace("manager.requiresReauthorization = !retryable", "manager.requiresReauthorization = IRPCPresencePolicy.requiresReauthorization(retryable: retryable)")
+replace("\t\tlet privateCustomText: String\n", "\t\tlet privateCustomText: String\n\t\tlet privateLargeText: String\n\t\tlet privateSmallText: String\n\t\tlet privateName: String\n")
+replace("\t\t\tprivateCustomText: customActivityText\n", "\t\t\tprivateCustomText: customActivityText,\n\t\t\tprivateLargeText: customLargeText,\n\t\t\tprivateSmallText: customSmallText,\n\t\t\tprivateName: configuredApplicationName\n")
+replace("\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))", """\t\t\t\tif !context.privateLargeText.isEmpty { description = description.replacingOccurrences(of: context.privateLargeText, with: \"[text]\") }
+\t\t\t\tif !context.privateSmallText.isEmpty { description = description.replacingOccurrences(of: context.privateSmallText, with: \"[text]\") }
+\t\t\t\tif !context.privateName.isEmpty { description = description.replacingOccurrences(of: context.privateName, with: \"[name]\") }
+\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))""")
+
+
+# Diagnostics report selected sources without exposing private URLs or keys.
+replace("\t\tlet sentSmall = smallCandidate.flatMap { rejectedSmallImages.contains($0) ? nil : $0 }", """\t\tlet sentSmall = smallCandidate.flatMap { rejectedSmallImages.contains($0) ? nil : $0 }
+\t\tlet source: String
+\t\tif sentLarge == nil { source = \"Text only\" }
+\t\telse if sentLarge == candidates[0] { source = \"Custom image\" }
+\t\telse if sentLarge == candidates[1] { source = \"Current resolved artwork\" }
+\t\telse { source = \"Configured fallback\" }
+\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\tuserInfo: [\"event\": \"assetSelection\", \"source\": source, \"small\": sentSmall != nil])""")
+
+
+# Authentication retries also honor an SDK-provided 429 retry-after.
+replace("\tprivate func scheduleReconnect() {", "\tprivate func scheduleReconnect(minimumDelay: TimeInterval = 0) {")
+replace("IRPCPresencePolicy.retryDelay(attempt: reconnectAttempt, retryAfter: 0, jitter: Double.random(in: 0...1))", "IRPCPresencePolicy.retryDelay(attempt: reconnectAttempt, retryAfter: minimumDelay, jitter: Double.random(in: 0...1))")
+for suffix in ("\n\t\tguard success else {", "\n\t\tTask { @MainActor in"):
+    old = "\t\tlet retryable = result.map { Discord_ClientResult_Retryable($0) } ?? true" + suffix
+    new = "\t\tlet status = result.map { Int(Discord_ClientResult_Status($0).rawValue) } ?? 0\n\t\tlet retryAfter = result.map { Double(Discord_ClientResult_RetryAfter($0)) } ?? 0\n\t\tlet retryable = (result.map { Discord_ClientResult_Retryable($0) } ?? true) || status == 429" + suffix
+    replace(old, new)
+old = "if retryable { DispatchQueue.main.async { manager.scheduleReconnect() } }"
+if source.count(old) != 2:
+    raise SystemExit("Unexpected authentication reconnect count")
+source = source.replace(old, "if retryable { DispatchQueue.main.async { manager.scheduleReconnect(minimumDelay: retryAfter) } }")
+
+
+# Retain a server-imposed reconnect deadline even if another timer exists.
+replace("\tprivate var reconnectAttempt = 0", "\tprivate var reconnectNotBefore: TimeInterval = 0\n\tprivate var reconnectAttempt = 0")
+replace("\tprivate func scheduleReconnect(minimumDelay: TimeInterval = 0) {\n\t\tguard !isShutDown", """\tprivate func scheduleReconnect(minimumDelay: TimeInterval = 0) {
+\t\tif minimumDelay.isFinite && minimumDelay > 0 {
+\t\t\treconnectNotBefore = max(reconnectNotBefore, ProcessInfo.processInfo.systemUptime + minimumDelay)
+\t\t}
+\t\tguard !isShutDown""")
+replace("\t\tlet delay = IRPCPresencePolicy.retryDelay(attempt: reconnectAttempt, retryAfter: minimumDelay, jitter: Double.random(in: 0...1))", "\t\tlet delay = IRPCPresencePolicy.retryDelay(attempt: reconnectAttempt, retryAfter: max(0, reconnectNotBefore - ProcessInfo.processInfo.systemUptime), jitter: Double.random(in: 0...1))")
+replace("\t\t\tguard !self.isReady && !self.isAuthorizing && !self.sdkReconnectInProgress else { return }\n\t\t\tTask", """\t\t\tguard !self.isReady && !self.isAuthorizing && !self.sdkReconnectInProgress else { return }
+\t\t\tif ProcessInfo.processInfo.systemUptime < self.reconnectNotBefore { self.scheduleReconnect(); return }
+\t\t\tTask""")
+replace("\t\t\t\tmanager.reconnectAttempt = 0\n", "\t\t\t\tmanager.reconnectAttempt = 0\n\t\t\t\tmanager.reconnectNotBefore = 0\n")
+replace("\t\t\t\tprint(\"⚠️ No existing token found or token invalid\")\n\t\t\t\treturn", """\t\t\t\trequiresReauthorization = true
+\t\t\t\thandleError(\"Discord session is missing or expired. Connect the account again.\")
+\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": true])
+\t\t\t\treturn""")
+replace("\t\t\tprint(\"❌ Failed to parse token data from Discord\")", """\t\t\tTask { @MainActor in
+\t\t\t\tguard !manager.isShutDown else { return }
+\t\t\t\tmanager.requiresReauthorization = true
+\t\t\t\tmanager.handleError(\"Discord session refresh returned no usable token. Connect the account again.\")
+\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": true])
+\t\t\t}""")
+
+
+# Do not leave the UI indefinitely authorizing if the code exchange fails.
+replace("""\t\tlet tokenCallback: Discord_Client_TokenExchangeCallback = {
+\t\t\tresult, token, refreshToken, tokenType, expiresIn, scope, userData in
+\t\t\tlet manager = Unmanaged<DiscordManager>.fromOpaque(userData!).takeUnretainedValue()
+
+\t\t\tif let tokenPtr""", """\t\tlet tokenCallback: Discord_Client_TokenExchangeCallback = {
+\t\t\tresult, token, refreshToken, tokenType, expiresIn, scope, userData in
+\t\t\tlet manager = Unmanaged<DiscordManager>.fromOpaque(userData!).takeUnretainedValue()
+\t\t\tguard let result = result, Discord_ClientResult_Successful(result) else {
+\t\t\t\tTask { @MainActor in
+\t\t\t\t\tguard !manager.isShutDown else { return }
+\t\t\t\t\tmanager.requiresReauthorization = true
+\t\t\t\t\tmanager.handleError(\"Discord authorization could not be completed. Check the application configuration and try again.\")
+\t\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": true])
+\t\t\t\t}
+\t\t\t\treturn
+\t\t\t}
+
+\t\t\tif let tokenPtr""")
+start = find_required("\t\t// Token exchange callback")
+end = find_required("\n\t\tDiscord_Client_GetToken(", start)
+section = source[start:end].rstrip("\n")
+old = "\t\t\t}\n\t\t}"
+if not section.endswith(old):
+    raise SystemExit("Unexpected authorization token callback ending")
+section = section[:-len(old)] + """\t\t\t} else {
+\t\t\t\tTask { @MainActor in
+\t\t\t\t\tguard !manager.isShutDown else { return }
+\t\t\t\t\tmanager.requiresReauthorization = true
+\t\t\t\t\tmanager.handleError(\"Discord returned no usable authorization token. Try connecting again.\")
+\t\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\t\tuserInfo: [\"event\": \"authRecovery\", \"required\": true])
+\t\t\t\t}
+\t\t\t}
+\t\t}"""
+source = source[:start] + section + source[end:]
+
+
+# SDK log lines are not guaranteed to scrub credentials. Preserve severity and
+# a few fixed diagnostics; native request results still carry redacted details.
+replace("\t\t\t\t\tlet safe = IRPCRedaction.sanitize(String(messageStr.prefix(1000)))", """\t\t\t\t\tlet lower = messageStr.lowercased()
+\t\t\t\t\tlet safe = lower.contains(\"client not ready\") ? \"Client not ready\" :
+\t\t\t\t\t\t(lower.contains(\"rate limit\") ? \"SDK rate limit reported\" : \"SDK warning or error; details withheld to protect credentials\")""")
+replace("\tpublic func hasStoredToken() -> Bool { loadExistingToken() != nil }", """\tprivate func redactStoredCredentials(_ value: String) -> String {
+\t\tvar result = value
+\t\tif let token = loadExistingToken() {
+\t\t\tfor secret in [token.accessToken, token.refreshToken].compactMap({ $0 }) where !secret.isEmpty {
+\t\t\t\tresult = result.replacingOccurrences(of: secret, with: \"[redacted]\")
+\t\t\t}
+\t\t}
+\t\treturn IRPCRedaction.sanitize(result)
+\t}
+
+\tpublic func hasStoredToken() -> Bool { loadExistingToken() != nil }""")
+replace("\t\t\t\t\tguard !manager.isShutDown else { return }\n\t\t\t\t\tNotificationCenter.default.post", "\t\t\t\t\tguard !manager.isShutDown else { return }\n\t\t\t\t\tlet sanitizedDescription = success ? safeDescription : manager.redactStoredCredentials(safeDescription)\n\t\t\t\t\tNotificationCenter.default.post")
+replace('"description": safeDescription,', '"description": sanitizedDescription,')
+replace('errorType: type, description: safeDescription, sentLarge:', 'errorType: type, description: sanitizedDescription, sentLarge:')
+
+
+replace('if !success && errorType == 6 && diagnosticID.isEmpty && presentationListening && !listeningUnsupported && description.lowercased().contains("activity type") {', 'if !success && IRPCPresencePolicy.shouldFallbackListening(errorType: errorType, description: description, requested: presentationListening, diagnostic: !diagnosticID.isEmpty, alreadyFallback: listeningUnsupported) {')
+
+
+# Authentication result strings are SDK-owned allocations; redact before UI.
+replace("\t\t\tDiscord_ClientResult_Error(result, &errorStr)\n\t\t\tif let errorPtr", "\t\t\tDiscord_ClientResult_Error(result, &errorStr)\n\t\t\tdefer { if let ptr = errorStr.ptr { Discord_Free(ptr) } }\n\t\t\tif let errorPtr")
+replace('manager.handleError("Authentication Error: \\(messageStr)")', 'manager.handleError("Authentication Error: \\(IRPCRedaction.sanitize(messageStr))")')
+
 path.chmod(path.stat().st_mode | stat.S_IWUSR)
 path.write_text(marker + patch_hash + "\n" + source)

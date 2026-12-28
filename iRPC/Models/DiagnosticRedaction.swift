@@ -11,7 +11,9 @@ enum IRPCRedaction {
             #"[A-Z0-9a-z._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#,
             #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#,
             #"\b\d{16,22}\b"#,
-            #"\b[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}\b"#
+            #"\b[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}\b"#,
+            #"\bmfa\.[A-Za-z0-9_-]{20,}\b"#,
+            #"\b[A-Za-z0-9_~+/=-]{40,}\b"#
         ]
         for pattern in patterns {
             text = text.replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)

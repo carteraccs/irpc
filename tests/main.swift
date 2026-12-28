@@ -29,6 +29,8 @@ expect(!sanitized.contains("abcdefghijklmnopqrstuvwxyz") && !sanitized.contains(
 let jsonSecret = #"{ "access_token": "secret with spaces", "password": "hidden value" }"#
 let jsonSafe = IRPCRedaction.sanitize(jsonSecret)
 expect(!jsonSafe.contains("secret with spaces") && !jsonSafe.contains("hidden value"), "quoted secrets")
+let opaque = "mfa.abcdefghijklmnopqrstuvwxyz0123456789"
+expect(!IRPCRedaction.sanitize(opaque).contains(opaque), "opaque Discord token redacted")
 expect(IRPCRedaction.sanitize("validation error: Activity type must be ActivityTypes::Playing").contains("Activity type must"), "useful native description retained")
 let longLog = String(repeating: "safe log entry\n", count: 1000)
 expect(IRPCRedaction.sanitize(longLog).count == longLog.count, "log export remains complete")
@@ -46,4 +48,50 @@ expect(IRPCPresencePolicy.appleMusicSongURL(URL(string: "https://music.apple.com
 expect(IRPCPresencePolicy.appleMusicSongURL(URL(string: "https://music.apple.com.attacker.invalid/test")) == nil, "foreign song URL rejected")
 expect(IRPCPresencePolicy.appleMusicSongURL(URL(string: "https://user@music.apple.com/us/song/test")) == nil, "credential URL rejected")
 expect(IRPCPresencePolicy.appleMusicSongURL(URL(string: "https://music.apple.com/us/artist/test")) == nil, "artist URL is not a song")
+expect(IRPCPresencePolicy.imageReference("apple_music") == "apple_music", "registered asset accepted")
+expect(IRPCPresencePolicy.imageReference("https://example.com/image.png") != nil, "HTTPS image accepted")
+expect(IRPCPresencePolicy.imageReference("http://example.com/image.png") == nil, "insecure image rejected")
+expect(IRPCPresencePolicy.imageReference("https://user:pass@example.com/image.png") == nil, "image credentials rejected")
+expect(IRPCPresencePolicy.imageReference("https://example.com/image.png?token=secret") == nil, "image query credentials rejected")
+expect(IRPCPresencePolicy.imageRecovery(errorType: 6, description: "Unable to resolve small image asset", hasLarge: true, hasSmall: true) == .small, "small-image fallback")
+expect(IRPCPresencePolicy.imageRecovery(errorType: 6, description: "Unable to resolve large image asset", hasLarge: true, hasSmall: false) == .large, "text-only fallback")
+expect(IRPCPresencePolicy.imageRecovery(errorType: 6, description: "Unable to resolve image asset", hasLarge: true, hasSmall: true) == .both, "ambiguous asset failure")
+expect(IRPCPresencePolicy.imageRecovery(errorType: 6, description: "invalid activity type", hasLarge: true, hasSmall: true) == .none, "unrelated validation is not retried")
+expect(IRPCPresencePolicy.imageRecovery(errorType: 1, description: "image unavailable", hasLarge: true, hasSmall: true) == .none, "network error is not misclassified")
+expect(IRPCPresencePolicy.imageRecovery(errorType: 6, description: "Unable to resolve small image asset", hasLarge: true, hasSmall: false) == .none, "no repeated retry once rejected image is removed")
+expect(IRPCPresencePolicy.imageReference("") == nil, "default small image is absent")
+let suite = "irpc.tests." + UUID().uuidString
+let defaults = UserDefaults(suiteName: suite)!
+var config = DiscordApplicationConfiguration()
+config.useCustom = true
+config.applicationID = "1370062110272520313"
+config.largeImage = "https://example.com/art.png"
+try config.save(to: defaults)
+expect(DiscordApplicationConfiguration.load(from: defaults) == config, "configuration persists")
+let persistedConfig = config
+config.applicationID = "not-an-id"
+expect(config.validationError != nil, "invalid application ID rejected")
+expect((try? config.save(to: defaults)) == nil, "invalid configuration cannot be saved")
+expect(DiscordApplicationConfiguration.load(from: defaults) == persistedConfig, "invalid save preserves existing configuration")
+config.applicationID = "1370062110272520313"
+config.smallImage = "http://example.com/insecure.png"
+expect(config.validationError != nil, "insecure custom image rejected")
+expect(DiscordApplicationConfiguration.requiresSwitch(from: 1, to: 2), "changed application requires a new client")
+expect(!DiscordApplicationConfiguration.requiresSwitch(from: 1, to: 1), "same application does not reconnect")
+defaults.removePersistentDomain(forName: suite)
+expect(IRPCPresencePolicy.tokenBelongs(tokenID: "legacy-uuid", applicationID: 1_370_062_110_272_520_313), "legacy token belongs to default")
+expect(!IRPCPresencePolicy.tokenBelongs(tokenID: "legacy-uuid", applicationID: 123456789012345678), "legacy token cannot be used by custom application")
+expect(IRPCPresencePolicy.tokenBelongs(tokenID: "app:123456789012345678:abc", applicationID: 123456789012345678), "token matched to application")
+expect(!IRPCPresencePolicy.tokenBelongs(tokenID: "app:123456789012345678:abc", applicationID: 1_370_062_110_272_520_313), "cross-application token rejected")
+expect(!IRPCPresencePolicy.tokenBelongs(tokenID: "app:1234567890123456789:abc", applicationID: 123456789012345678), "token ID prefix cannot match another application")
+expect(!IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 20, changed: true, previousPosition: 0, position: 10, minimumInterval: 30), "custom update interval respected")
+expect(IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 40, changed: true, previousPosition: 0, position: 30, minimumInterval: 30), "change sent after custom interval")
+expect(IRPCPresencePolicy.imageCandidate(custom: nil, album: "album", fallback: "fallback", rejected: []) == "album", "album artwork preferred")
+expect(IRPCPresencePolicy.imageCandidate(custom: nil, album: "album", fallback: "fallback", rejected: ["album"]) == "fallback", "configured fallback follows rejected album")
+expect(IRPCPresencePolicy.imageCandidate(custom: nil, album: "album", fallback: "fallback", rejected: ["album", "fallback"]) == nil, "rejected images produce text only")
+expect(IRPCPresencePolicy.requiresReauthorization(retryable: false), "permanent authentication failure requests reauthorization")
+expect(!IRPCPresencePolicy.requiresReauthorization(retryable: true), "transient authentication failure can retry")
+expect(IRPCPresencePolicy.shouldFallbackListening(errorType: 6, description: "Activity type must be ActivityTypes::Playing", requested: true, diagnostic: false, alreadyFallback: false), "unsupported Listening falls back")
+expect(!IRPCPresencePolicy.shouldFallbackListening(errorType: 6, description: "Activity type must be Playing", requested: true, diagnostic: true, alreadyFallback: false), "diagnostic comparison does not hide Listening failure")
+expect(!IRPCPresencePolicy.shouldFallbackListening(errorType: 6, description: "Unable to resolve small image asset", requested: true, diagnostic: false, alreadyFallback: false), "asset error does not change activity type")
 print("Presence policy tests passed")

@@ -14,12 +14,14 @@ import UIKit
 
 public struct DiscordSettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    let discord: DiscordManager
+    @ObservedObject var discord: DiscordManager
     @Binding var isAuthenticating: Bool
     let nowPlaying: NowPlayingData
     let isPlaying: Bool
     let isPaused: Bool
     let songURL: URL?
+    let applicationConfiguration: DiscordApplicationConfiguration
+    let applyApplicationConfiguration: (DiscordApplicationConfiguration) -> Void
     let refreshPresence: () -> Void
     
     @StateObject private var viewModel: DiscordSettingsViewModel
@@ -40,11 +42,13 @@ public struct DiscordSettingsView: View {
         discord.isAuthenticated && viewModel.isUserDataLoaded
     }
     
-    public init(discord: DiscordManager, isAuthenticating: Binding<Bool>, nowPlaying: NowPlayingData, isPlaying: Bool, isPaused: Bool, songURL: URL?, refreshPresence: @escaping () -> Void) {
+    init(discord: DiscordManager, isAuthenticating: Binding<Bool>, nowPlaying: NowPlayingData, isPlaying: Bool, isPaused: Bool, songURL: URL?, applicationConfiguration: DiscordApplicationConfiguration, applyApplicationConfiguration: @escaping (DiscordApplicationConfiguration) -> Void, refreshPresence: @escaping () -> Void) {
         self.nowPlaying = nowPlaying
         self.isPlaying = isPlaying
         self.isPaused = isPaused
         self.songURL = songURL
+        self.applicationConfiguration = applicationConfiguration
+        self.applyApplicationConfiguration = applyApplicationConfiguration
         self.refreshPresence = refreshPresence
         self.discord = discord
         self._isAuthenticating = isAuthenticating
@@ -74,12 +78,20 @@ public struct DiscordSettingsView: View {
             }
 
             Section {
+                NavigationLink("Discord Application") {
+                    DiscordApplicationSettingsView(discord: discord, configuration: applicationConfiguration,
+                        apply: applyApplicationConfiguration, refreshPresence: refreshPresence)
+                }
                 NavigationLink("Rich Presence") {
-                    PresenceSettingsView(playback: nowPlaying, isPlaying: isPlaying, isPaused: isPaused, songURL: songURL)
+                    PresenceSettingsView(playback: nowPlaying, isPlaying: isPlaying, isPaused: isPaused, songURL: songURL, applicationConfiguration: applicationConfiguration)
                 }
                 NavigationLink("Diagnostics") {
-                    DiagnosticsView(discord: discord, nowPlaying: nowPlaying, isPlaying: isPlaying, refreshPresence: refreshPresence)
+                    DiagnosticsView(discord: discord, nowPlaying: nowPlaying, isPlaying: isPlaying, applicationConfiguration: applicationConfiguration, refreshPresence: refreshPresence)
                 }
+            }
+
+            if let error = discord.errorMessage {
+                Section { Text(IRPCRedaction.sanitize(error)).font(.caption).foregroundStyle(.red) }
             }
 
             // Only show reconnect button when fully authenticated with user data
@@ -94,6 +106,7 @@ public struct DiscordSettingsView: View {
         .navigationTitle("Discord Settings")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            if discord.errorMessage != nil && !discord.isAuthorizing { isAuthenticating = false }
             viewModel.checkInitialState()
         }
         .onChange(of: discord.isAuthenticated) { _, newValue in
@@ -101,6 +114,9 @@ public struct DiscordSettingsView: View {
                 isAuthenticating = false
             }
             viewModel.handleAuthenticationStateChange(newValue)
+        }
+        .onChange(of: discord.errorMessage) { _, error in
+            if error != nil { isAuthenticating = false; viewModel.cancelObservation() }
         }
         .onDisappear {
             viewModel.cancelObservation()

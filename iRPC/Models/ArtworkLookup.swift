@@ -20,7 +20,9 @@ actor ArtworkLookup {
     private var cacheGeneration = 0
     private var validationCache: [URL: Entry] = [:]
     private var artistCache: [String: Entry] = [:]
-    private var pendingArtists: [String: Task<URL?, Never>] = [:]
+    private struct ArtistResult { let url: URL?; let failed: Bool }
+    private var pendingArtists: [String: Task<ArtistResult, Never>] = [:]
+    private var artistBackoffUntil: Date?
 
     func url(title: String, artist: String) async -> URL? {
         let key = Self.normalized(title) + "|" + Self.normalized(artist)
@@ -44,6 +46,7 @@ actor ArtworkLookup {
         cache.removeAll()
         validationCache.removeAll()
         artistCache.removeAll()
+        artistBackoffUntil = nil
         for task in pendingArtists.values { task.cancel() }
         pendingArtists.removeAll()
         for task in pending.values { task.cancel() }
@@ -54,37 +57,45 @@ actor ArtworkLookup {
         let key = Self.normalized(name)
         guard !key.isEmpty else { return nil }
         if let entry = artistCache[key], entry.expires > Date() { return entry.url }
-        if let task = pendingArtists[key] { return await task.value }
+        if let task = pendingArtists[key] { return await task.value.url }
+        if let until = artistBackoffUntil, until > Date() { return nil }
+        guard MusicAuthorization.currentStatus == .authorized else { return nil }
         let generation = cacheGeneration
         let task = Task { await Self.searchArtist(name: name) }
         pendingArtists[key] = task
         let result = await task.value
         guard generation == cacheGeneration else { return nil }
         pendingArtists[key] = nil
+        if result.failed { artistBackoffUntil = Date().addingTimeInterval(900) }
         if artistCache.count >= 200, let oldest = artistCache.min(by: { $0.value.expires < $1.value.expires })?.key {
             artistCache.removeValue(forKey: oldest)
         }
-        artistCache[key] = Entry(url: result, expires: Date().addingTimeInterval(result == nil ? 120 : 86400))
-        return result
+        artistCache[key] = Entry(url: result.url, expires: Date().addingTimeInterval(result.url == nil ? 900 : 86400))
+        return result.url
     }
 
-    private static func searchArtist(name: String) async -> URL? {
+    private static func searchArtist(name: String) async -> ArtistResult {
         do {
             var request = MusicCatalogSearchRequest(term: name, types: [Artist.self])
             request.includeTopResults = true
             let response = try await request.response()
             for result in response.topResults {
                 if case .artist = result, normalized(result.title) == normalized(name) {
-                    return result.artwork?.url(width: 300, height: 300)
+                    return ArtistResult(url: result.artwork?.url(width: 300, height: 300), failed: false)
                 }
             }
         } catch {
             let nsError = error as NSError
             let description = IRPCRedaction.sanitize(nsError.localizedDescription.replacingOccurrences(of: name, with: "[artist]"))
-            let message = "Artist artwork search failed (\(nsError.domain), code \(nsError.code)): \(description)"
-            await MainActor.run { Diagnostics.shared.log(.warning, message) }
+            let category = IRPCRedaction.sanitize(String(String(reflecting: error).prefix(300)).replacingOccurrences(of: name, with: "[artist]"))
+            let message = "Artist artwork search failed (\(nsError.domain), code \(nsError.code), \(category)): \(description)"
+            await MainActor.run {
+                Diagnostics.shared.musicKitIssue = "Artist catalog request failed. Check MusicKit App Service, signing, Apple Music authorization and account."
+                Diagnostics.shared.log(.warning, message)
+            }
+            return ArtistResult(url: nil, failed: true)
         }
-        return nil
+        return ArtistResult(url: nil, failed: false)
     }
 
     func validatedArtistURL(name: String) async -> URL? {
@@ -93,10 +104,11 @@ actor ArtworkLookup {
     }
 
     // Resolve without blocking presence; only publish remotely accessible HTTPS images.
-    func validatedURL(native: URL?, title: String, artist: String) async -> URL? {
-        if let native = native, await isUsable(native) { return native }
-        guard let fallback = await url(title: title, artist: artist) else { return nil }
-        return await isUsable(fallback) ? fallback : nil
+    func resolvedArtwork(native: URL?, title: String, artist: String) async -> (url: URL?, source: String) {
+        if let native = native, await isUsable(native) { return (native, "Current album") }
+        if let catalog = await url(title: title, artist: artist), await isUsable(catalog) { return (catalog, "Apple Music catalog") }
+        if let artistImage = await validatedArtistURL(name: artist) { return (artistImage, "Artist artwork") }
+        return (nil, "Configured fallback or text only")
     }
 
     private func isUsable(_ url: URL) async -> Bool {
