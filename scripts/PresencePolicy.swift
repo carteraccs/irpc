@@ -2,6 +2,17 @@ import Foundation
 
 // Pure policy shared by the SDK wrapper and its portable tests.
 struct IRPCPresencePolicy {
+    static func activityText(_ value: String, minimumBytes: Int = 0, maximumBytes: Int = 128) -> String {
+        var result = ""
+        for character in value {
+            let part = String(character)
+            if result.utf8.count + part.utf8.count > maximumBytes { break }
+            result.append(character)
+        }
+        while result.utf8.count < minimumBytes { result.append(" ") }
+        return result
+    }
+
     static func shouldRetryPresence(retryable: Bool, running: Bool, hasPlayback: Bool) -> Bool {
         retryable && running && hasPlayback
     }

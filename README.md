@@ -36,13 +36,9 @@
    cd irpc
    ```
 
-2. Open the `iRPC Mobile` project in Xcode:
-
-   ```bash
-   open iRPC.xcodeproj
-   ```
-
-3. Build and run the app on your iOS device.
+2. On a Mac with Xcode, run `scripts/build-ios.sh` to resolve and patch the
+   pinned Discord SDK before compiling. Configure signing in Xcode as needed
+   to run on a device; the project signing settings are unchanged.
 
 ---
 
@@ -95,44 +91,58 @@ This project is licensed under the Apache License 2.0 — see the [LICENSE](LICE
 
 ## Build and diagnostics
 
-The app target requires iOS 17.6 or later. To build the same patched SDK used
-by Codemagic, run `scripts/build-ios.sh` on a Mac with Xcode installed. Pass
-Xcode build settings to the script as arguments. Codemagic runs the portable
-policy and patch tests before invoking the same script and packaging an unsigned
-IPA. The script resolves the pinned package, applies a version-checked patch, and
-builds using the same checkout. Running Xcode directly without first resolving
-and patching its own package checkout uses the upstream wrapper instead.
-Signing settings in the project are unchanged.
+The app target requires iOS 17.6 or later. Run `scripts/build-ios.sh` on a Mac
+with Xcode to build the same patched SDK used by Codemagic. Build settings can
+be passed as script arguments. The script resolves the lockfile, checks the
+DiscordSocialKit Git revision, and fails if the SDK source does not match the
+patch. Codemagic runs the portable tests before invoking the same script and
+packaging an unsigned IPA. A direct Xcode build needs the same patched package
+checkout; the app's diagnostic activity tests depend on the patched wrapper.
 
-Settings → Diagnostics provides searchable, bounded in-memory logs; authentication,
-connection and playback state; a sanitized representation of the last submitted
-activity; SDK response timing and result counters; resident memory and process CPU average; app state;
-and refresh, reconnect, test, cache clearing and report-sharing controls. The
-SDK sends a native activity object, so the JSON shown is a representation, not a
-wire capture. Track text and artwork URLs are redacted from that representation
-and reports; live playback metadata is displayed separately. The app does not
-collect raw SDK log messages, token values, response bodies or error details in
-its diagnostic report. Separate network latency is not exposed by the current integration. Logs and counters reset when the app exits.
+The pinned native SDK includes the validation message `Activity type must be
+ActivityTypes::Playing`. Normal updates therefore use Playing; Settings →
+Diagnostics provides explicit Playing and Listening tests with independent,
+correlated SDK callbacks. The original `HTTP 0` label was misleading: zero is
+`HttpStatusCode_None`, and the SDK only supplies HTTP status for HTTP errors.
+The diagnostic screen now shows native error category, code, sanitized text,
+retryability and duration. The actual result from a device is still needed to
+confirm which error caused a particular failure. The wrapper requests the SDK's
+default presence scopes, but a Connected or Ready state does not establish that
+Discord will display an activity.
 
-The patched wrapper uses Listening activities, serializes presence submissions,
-deduplicates unchanged playback, and retries retryable failures with exponential
-backoff and the SDK's retry-after delay. It waits for the SDK's own reconnecting
-and rate-limit states before retrying a terminal disconnect. Playback changes and
-connection state are observed; a one-second playback sample remains for progress
-and seek detection. Artwork lookup is nonblocking, coalesced and bounded. These
-behaviors and actual Discord rendering still need validation on an iOS device;
-an accepted request does not guarantee visibility on every Discord client.
+Diagnostics includes a toolbar Copy Logs action, filtered and individual log
+copying, native sharing and TXT export, and a report with app/SDK versions,
+connection state, activity preview, test outcomes and image inspection. Logs
+are bounded to 500 entries. Known credential patterns, URLs, email addresses,
+IP addresses, and long numeric identifiers are redacted; native request errors
+also have the current track and artist replaced. Redaction is best effort, not a
+proof that arbitrary text contains no personal information. Review reports
+before sharing. The preview describes native SDK fields rather than wire JSON.
 
-The app does not use silent audio or notifications to keep itself alive. iOS may
-suspend it in the background, so updates and retries cannot be guaranteed until it
-resumes. Playback, authorization, network interruptions, background suspension,
-Discord account privacy settings and activity rendering should be tested on a
-signed device after the remote build succeeds.
+Artwork lookup is asynchronous and coalesced, and presence is sent without
+waiting for a lookup. Only HTTPS URLs within the SDK's 256-byte asset limit are
+submitted to Discord. Failed album image loads show a music-note fallback and
+try a catalog alternative; the inspector can fetch and decode an image and
+report its response, dimensions and local URL-cache state. It cannot verify
+Discord's image proxy or display. Artist artwork is looked up through MusicKit catalog top results, matched by
+artist name, and used as an optional small image after URL validation. Missing
+or unauthorized artist artwork falls back to a generic icon. Discord's application
+icon and named assets depend on its developer portal configuration; no unverified
+asset identifier is hard-coded. The bundled Discord logo has its own vector image
+asset.
 
-To run the portable checks locally:
+The wrapper serializes and deduplicates presence updates, retries retryable
+failures with exponential backoff and the SDK's retry-after, and defers to the
+SDK's reconnecting and rate-limit states. Playback and connection changes are
+observed, with a one-second playback sample for progress and seek detection.
+iOS may suspend the app in the background; it does not use silent audio to
+remain active. Activity rendering, permissions, image proxy behavior and
+background recovery require testing on a signed iOS device.
+
+Portable checks:
 
 ```sh
 python3 -m unittest discover -s tests -v
-swiftc scripts/PresencePolicy.swift tests/main.swift -o /tmp/irpc-policy-tests
+swiftc scripts/PresencePolicy.swift iRPC/Models/DiagnosticRedaction.swift tests/main.swift -o /tmp/irpc-policy-tests
 /tmp/irpc-policy-tests
 ```

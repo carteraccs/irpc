@@ -132,6 +132,9 @@ private struct UserProfileView: View {
                             .frame(width: 48, height: 48)
                     }
                 }
+            } else {
+                Circle().fill(.secondary.opacity(0.2)).frame(width: 48, height: 48)
+                    .overlay { Image(systemName: "person.fill").foregroundStyle(.secondary) }
             }
 
             VStack(alignment: .leading, spacing: 4) {

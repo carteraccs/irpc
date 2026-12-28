@@ -21,4 +21,15 @@ expect(IRPCPresencePolicy.shouldReconnect(pending: false, authorizing: false, sd
 expect(!IRPCPresencePolicy.shouldReconnect(pending: true, authorizing: false, sdkManaged: false, hasToken: true), "coalesce reconnect")
 expect(!IRPCPresencePolicy.shouldReconnect(pending: false, authorizing: false, sdkManaged: true, hasToken: true), "respect SDK reconnect and rate limit")
 expect(!IRPCPresencePolicy.shouldReconnect(pending: false, authorizing: false, sdkManaged: false, hasToken: false), "no stored session")
+expect(IRPCPresencePolicy.activityText("a", minimumBytes: 2).utf8.count == 2, "short title")
+expect(IRPCPresencePolicy.activityText(String(repeating: "🎵", count: 100)).utf8.count <= 128, "UTF-8 size limit")
+let secret = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz.012345.abcdefghijklmnopqrstuv user@example.com https://example.com/private?token=abc"
+let sanitized = IRPCRedaction.sanitize(secret)
+expect(!sanitized.contains("abcdefghijklmnopqrstuvwxyz") && !sanitized.contains("user@example.com") && !sanitized.contains("example.com"), "redaction")
+let jsonSecret = #"{ "access_token": "secret with spaces", "password": "hidden value" }"#
+let jsonSafe = IRPCRedaction.sanitize(jsonSecret)
+expect(!jsonSafe.contains("secret with spaces") && !jsonSafe.contains("hidden value"), "quoted secrets")
+expect(IRPCRedaction.sanitize("validation error: Activity type must be ActivityTypes::Playing").contains("Activity type must"), "useful native description retained")
+let longLog = String(repeating: "safe log entry\n", count: 1000)
+expect(IRPCRedaction.sanitize(longLog).count == longLog.count, "log export remains complete")
 print("Presence policy tests passed")

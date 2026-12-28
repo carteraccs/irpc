@@ -26,7 +26,27 @@ class SDKPatchTests(unittest.TestCase):
             source = one.read_text()
             for required in ("Discord_ActivityTypes_Listening", "Discord_ClientResult_RetryAfter", "Discord_ClientResult_Successful", "presenceGeneration", "!inFlight", "IRPCPresencePolicy.shouldSend", "contextPtr.deinitialize(count: 1)"):
                 self.assertIn(required, source)
-            self.assertNotIn("Discord_ActivityTypes_Playing)", source)
+            self.assertIn("diagnosticListening ? Discord_ActivityTypes_Listening : Discord_ActivityTypes_Playing", source)
+            self.assertIn("Discord_ClientResult_Type", source)
+            self.assertIn("Discord_ClientResult_ErrorCode", source)
+            self.assertIn("Discord_Free(ptr)", source)
+            self.assertIn("context.diagnosticID", source)
+            self.assertIn("IRPCRedaction.sanitize", source)
+            self.assertIn("Discord_ClientResult_Retryable", source)
+            self.assertIn("!blockedAfterFailure", source)
+            self.assertIn("blockedAfterFailure = true", source)
+            self.assertIn("setArtistArtworkURL", source)
+            self.assertIn("Discord_ActivityAssets_SetSmallImage", source)
+
+    def test_old_patch_marker_fails_without_modifying_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "source.swift"
+            path.write_text("// IRPC_PATCH_VERSION: old-version\ncontents\n")
+            before = path.read_bytes()
+            result = self.run_patch(path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("different iRPC patch", result.stderr)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_unknown_source_fails_without_modifying_it(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -8,7 +8,8 @@ import hashlib
 path = Path(sys.argv[1])
 source = path.read_text()
 policy_path = Path(__file__).parent / "PresencePolicy.swift"
-patch_hash = hashlib.sha256(Path(__file__).read_bytes() + policy_path.read_bytes()).hexdigest()
+redaction_path = Path(__file__).parent.parent / "iRPC/Models/DiagnosticRedaction.swift"
+patch_hash = hashlib.sha256(Path(__file__).read_bytes() + policy_path.read_bytes() + redaction_path.read_bytes()).hexdigest()
 marker = "// IRPC_PATCH_VERSION: "
 if source.startswith(marker):
     if source.splitlines()[0] == marker + patch_hash:
@@ -21,13 +22,19 @@ def replace(old, new):
         raise SystemExit(f"Unexpected DiscordSocialKit source: {old[:90]!r}")
     source = source.replace(old, new, 1)
 
+def find_required(needle, start=0):
+    try:
+        return source.index(needle, start)
+    except ValueError:
+        raise SystemExit(f"SDK patch failed: required source block missing: {needle[:90]!r}")
+
 replace("private let presenceUpdateInterval: TimeInterval = 15", """private let presenceUpdateInterval: TimeInterval = 15
 	private var lastSentAt: TimeInterval = 0
 	private let minimumSendInterval: TimeInterval = 4
 	private let refreshInterval: TimeInterval = 30""")
 
-start = source.index("\t\t// Check cache first")
-end = source.index("\n\t\t// Add assets to activity", start)
+start = find_required("\t\t// Check cache first")
+end = find_required("\n\t\t// Add assets to activity", start)
 source = source[:start] + """		// Use the artwork already resolved by the application; never wait on a catalog request.
 		if let url = artworkURL, validateAssetURL(url) {
 			var artworkStr = makeDiscordString(from: url.absoluteString)
@@ -83,8 +90,8 @@ replace("await stopUpdates()  // Clear any existing timer first", """updateTimer
 		updateTimer = nil
 		lastSentAt = 0
 		guard isRunning else { return }""")
-start = source.index("\t\t// Perform an immediate update if we have playback info")
-end = source.index("\n\tprivate func handleError", start)
+start = find_required("\t\t// Perform an immediate update if we have playback info")
+end = find_required("\n\tprivate func handleError", start)
 source = source[:start] + """		publishIfNeeded()
 		// A periodic fallback; normal track changes are handled by updateCurrentPlayback.
 		updateTimer = Timer.scheduledTimer(withTimeInterval: presenceUpdateInterval, repeats: true) { [weak self] _ in
@@ -111,8 +118,8 @@ replace("\t\tlet manager: DiscordManager\n\t}", """\t\tlet manager: DiscordManag
 \t\tlet artworkPtr: UnsafeMutablePointer<UInt8>?
 \t\tlet hoverPtr: UnsafeMutablePointer<UInt8>?
 \t}""")
-start = source.index("\t\t\t\tif let result = result {", source.index("private static let richPresenceCallback"))
-end = source.index("\n\t\t\t}", start)
+start = find_required("\t\t\t\tif let result = result {", find_required("private static let richPresenceCallback"))
+end = find_required("\n\t\t\t}", start)
 source = source[:start] + """\t\t\t\tlet success = result.map { Discord_ClientResult_Successful($0) } ?? false
 \t\t\t\tlet retryable = result.map { Discord_ClientResult_Retryable($0) } ?? true
 \t\t\t\tlet retryAfter = result.map { Double(Discord_ClientResult_RetryAfter($0)) } ?? 0
@@ -266,8 +273,8 @@ replace("\tpublic func clearPlayback() {\n\t\tpresenceGeneration += 1", "\tpubli
 replace("\tprivate func stopUpdates() async {\n\t\tprint", "\tprivate func stopUpdates() async {\n\t\tpresenceGeneration += 1\n\t\tinFlight = false\n\t\tretryWork?.cancel()\n\t\tprint")
 
 # Guard invalid playback positions and omit timestamps for unknown duration.
-start = source.index("\t\t// Convert all times to milliseconds")
-end = source.index("\n\t\t// Create context for cleanup", start)
+start = find_required("\t\t// Convert all times to milliseconds")
+end = find_required("\n\t\t// Create context for cleanup", start)
 source = source[:start] + """\t\tif duration.isFinite && duration > 0 && duration < 86400 && currentTime.isFinite {
 \t\t\tlet now = Date().timeIntervalSince1970
 \t\t\tlet position = min(max(currentTime, 0), duration)
@@ -294,6 +301,148 @@ replace("\t\tlet delay = min(300.0, pow(2.0, Double(min(reconnectAttempt, 8)))) 
 
 replace("} else if retryable && isRunning && currentPlaybackInfo != nil {", "} else if IRPCPresencePolicy.shouldRetryPresence(retryable: retryable, running: isRunning, hasPlayback: currentPlaybackInfo != nil) {")
 replace("guard reconnectWork == nil, !isAuthorizing, !sdkReconnectInProgress, loadExistingToken() != nil else { return }", "guard IRPCPresencePolicy.shouldReconnect(pending: reconnectWork != nil, authorizing: isAuthorizing, sdkManaged: sdkReconnectInProgress, hasToken: loadExistingToken() != nil) else { return }")
+
+
+# The pinned native SDK validates Playing activities; Listening is available
+# only as an explicit comparison test, never as the production default.
+replace("Discord_Activity_SetType(&activity, Discord_ActivityTypes_Listening)", "Discord_Activity_SetType(&activity, diagnosticListening ? Discord_ActivityTypes_Listening : Discord_ActivityTypes_Playing)")
+replace("\tprivate var inFlight = false", "\tprivate var diagnosticListening = false\n\tprivate var inFlight = false")
+replace("\tpublic func updateCurrentPlayback(", """\tpublic func setDiagnosticListening(_ enabled: Bool) {
+\t\tdiagnosticListening = enabled
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func updateCurrentPlayback(""")
+replace("\t\tlet sentAt: TimeInterval\n", "\t\tlet sentAt: TimeInterval\n\t\tlet activityType: String\n")
+replace("\t\t\tsentAt: ProcessInfo.processInfo.systemUptime,", "\t\t\tsentAt: ProcessInfo.processInfo.systemUptime,\n\t\t\tactivityType: diagnosticListening ? \"Listening\" : \"Playing\",")
+replace("\t\t\t\tlet latency = ProcessInfo.processInfo.systemUptime - context.sentAt", """\t\t\t\tlet type = result.map { Int(Discord_ClientResult_Type($0).rawValue) } ?? -1
+\t\t\t\tlet code = result.map { Int(Discord_ClientResult_ErrorCode($0)) } ?? 0
+\t\t\t\tvar nativeError = Discord_String()
+\t\t\t\tvar description = result == nil ? \"SDK returned no result\" : \"\"
+\t\t\t\tif let result = result {
+\t\t\t\t\tDiscord_ClientResult_Error(result, &nativeError)
+\t\t\t\t\tif let ptr = nativeError.ptr {
+\t\t\t\t\t\tdescription = String(bytes: UnsafeRawBufferPointer(start: ptr, count: Int(nativeError.size)), encoding: .utf8) ?? \"Invalid SDK error encoding\"
+\t\t\t\t\t\tDiscord_Free(ptr)
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))
+\t\t\t\tlet latency = ProcessInfo.processInfo.systemUptime - context.sentAt""")
+replace("\t\t\t\tlet generation = context.generation\n\t\t\t\tTask", "\t\t\t\tlet generation = context.generation\n\t\t\t\tlet activityType = context.activityType\n\t\t\t\tTask")
+replace('userInfo: ["event": "presence", "success": success, "status": status, "latency": latency]', 'userInfo: ["event": "presence", "success": success, "status": status, "latency": latency, "nativeType": type, "code": code, "description": description, "retryable": retryable, "retryAfter": retryAfter, "activityType": activityType]')
+if source.count('userInfo: ["event": "retry"]') != 2:
+    raise SystemExit("Unexpected SDK retry event count")
+source = source.replace('userInfo: ["event": "retry"]', 'userInfo: ["event": "retry", "delay": delay]')
+# Do not pass local/unsupported URLs into Discord validation.
+replace('return urlString.count >= 1 && urlString.count <= 256', 'return url.scheme?.lowercased() == "https" && !urlString.isEmpty && urlString.utf8.count <= 256')
+# The SDK documents a maximum length of 128 for the artwork tooltip.
+replace('makeDiscordString(from: "\\(title) by \\(artist)")', 'makeDiscordString(from: String("\\(title) by \\(artist)".prefix(128)))')
+replace("@MainActor\npublic final class DiscordManager", redaction_path.read_text() + "\n@MainActor\npublic final class DiscordManager")
+
+
+replace("\t\tlet activityType: String\n", "\t\tlet activityType: String\n\t\tlet privateTitle: String\n\t\tlet privateArtist: String\n")
+replace("\t\t\tactivityType: diagnosticListening ? \"Listening\" : \"Playing\",", "\t\t\tactivityType: diagnosticListening ? \"Listening\" : \"Playing\",\n\t\t\tprivateTitle: title,\n\t\t\tprivateArtist: artist,")
+replace("\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))", """\t\t\t\tif !context.privateTitle.isEmpty { description = description.replacingOccurrences(of: context.privateTitle, with: \"[track]\") }
+\t\t\t\tif !context.privateArtist.isEmpty { description = description.replacingOccurrences(of: context.privateArtist, with: \"[artist]\") }
+\t\t\t\tdescription = IRPCRedaction.sanitize(String(description.prefix(2000)))""")
+replace('userInfo: ["event": "status", "status": statusName]', 'userInfo: ["event": "status", "status": statusName, "error": Int(error.rawValue), "detail": Int(errorDetail)]')
+
+
+# Discord validates field lengths in UTF-8 bytes.
+replace('let detailsPtr = makeStringBuffer(from: title).ptr', 'let safeTitle = IRPCPresencePolicy.activityText(title, minimumBytes: 2)\n\t\tlet detailsPtr = makeStringBuffer(from: safeTitle).ptr')
+replace('detailsStr.size = Int(Int32(title.utf8.count))', 'detailsStr.size = safeTitle.utf8.count')
+replace('let statePtr = makeStringBuffer(from: "by \\(artist)").ptr', 'let safeState = IRPCPresencePolicy.activityText("by \\(artist)", minimumBytes: 2)\n\t\tlet statePtr = makeStringBuffer(from: safeState).ptr')
+replace('stateStr.size = Int(Int32(("by \\(artist)").utf8.count))', 'stateStr.size = safeState.utf8.count')
+replace('makeDiscordString(from: String("\\(title) by \\(artist)".prefix(128)))', 'makeDiscordString(from: IRPCPresencePolicy.activityText("\\(title) by \\(artist)", minimumBytes: 2))')
+
+
+# Correlate explicit diagnostic activities with their own callbacks only.
+replace("\t\tlet activityType: String\n", "\t\tlet activityType: String\n\t\tlet diagnosticID: String\n")
+replace("\t\t\tactivityType: diagnosticListening ? \"Listening\" : \"Playing\",", "\t\t\tactivityType: diagnosticListening ? \"Listening\" : \"Playing\",\n\t\t\tdiagnosticID: id.hasPrefix(\"irpc-diagnostic-\") ? id : \"\",")
+replace("\t\t\t\tlet activityType = context.activityType\n", "\t\t\t\tlet activityType = context.activityType\n\t\t\t\tlet diagnosticID = context.diagnosticID\n")
+replace('"activityType": activityType]', '"activityType": activityType, "diagnosticID": diagnosticID]')
+
+
+# Forward bounded, redacted warning/error text, not raw SDK logs.
+replace('print("[Discord \\(severityStr)] SDK event (details suppressed)")', """if severity == Discord_LoggingSeverity_Warning || severity == Discord_LoggingSeverity_Error {
+\t\t\t\t\tlet safe = IRPCRedaction.sanitize(String(messageStr.prefix(1000)))
+\t\t\t\t\tNotificationCenter.default.post(name: Notification.Name(\"IRPCSDKEvent\"), object: nil,
+\t\t\t\t\t\tuserInfo: [\"event\": \"sdkLog\", \"severity\": severityStr, \"message\": safe])
+\t\t\t\t}""")
+
+
+replace("\t\t\t\tlet latency = ProcessInfo.processInfo.systemUptime - context.sentAt", "\t\t\t\tlet safeDescription = description\n\t\t\t\tlet latency = ProcessInfo.processInfo.systemUptime - context.sentAt")
+replace('"description": description,', '"description": safeDescription,')
+
+
+# Optional artist image is resolved by the app and never delays metadata.
+replace("\tprivate var diagnosticListening = false", "\tprivate var artistArtworkURL: URL?\n\tprivate var diagnosticListening = false")
+replace("\t\tlet hoverPtr: UnsafeMutablePointer<UInt8>?\n", "\t\tlet hoverPtr: UnsafeMutablePointer<UInt8>?\n\t\tlet artistPtr: UnsafeMutablePointer<UInt8>?\n")
+replace("\t\t\t\t\tcontext.hoverPtr?.deallocate()", "\t\t\t\t\tcontext.hoverPtr?.deallocate()\n\t\t\t\t\tcontext.artistPtr?.deallocate()")
+replace("\t\tvar hoverPtr: UnsafeMutablePointer<UInt8>?\n", "\t\tvar hoverPtr: UnsafeMutablePointer<UInt8>?\n\t\tvar artistPtr: UnsafeMutablePointer<UInt8>?\n")
+replace("\t\t// Add assets to activity", """\t\tif let url = artistArtworkURL, validateAssetURL(url) {
+\t\t\tvar small = makeDiscordString(from: url.absoluteString)
+\t\t\tartistPtr = small.ptr
+\t\t\tDiscord_ActivityAssets_SetSmallImage(&assets, &small)
+\t\t}
+
+\t\t// Add assets to activity""")
+replace("\t\t\thoverPtr: hoverPtr\n\t\t)", "\t\t\thoverPtr: hoverPtr,\n\t\t\tartistPtr: artistPtr\n\t\t)")
+replace("\tpublic func setDiagnosticListening(_ enabled: Bool) {", """\tpublic func setArtistArtworkURL(_ url: URL?) {
+\t\tguard artistArtworkURL != url else { return }
+\t\tartistArtworkURL = url
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func setDiagnosticListening(_ enabled: Bool) {""")
+
+
+# Comparison tests omit images unless specifically testing asset submission.
+replace("\tprivate var diagnosticListening = false", "\tprivate var diagnosticImagesEnabled = true\n\tprivate var diagnosticListening = false")
+replace("\t\tif let url = artistArtworkURL, validateAssetURL(url) {", "\t\tif diagnosticImagesEnabled, let url = artistArtworkURL, validateAssetURL(url) {")
+replace("\tpublic func setDiagnosticListening(_ enabled: Bool) {", """\tpublic func setDiagnosticImagesEnabled(_ enabled: Bool) {
+\t\tdiagnosticImagesEnabled = enabled
+\t\tlastTitle = \"\"
+\t}
+
+\tpublic func setDiagnosticListening(_ enabled: Bool) {""")
+# The elapsed calculation moved into the shared policy.
+replace("\t\tlet elapsed = now - lastSentAt\n\t\tlet changed", "\t\tlet changed")
+
+
+# Do not periodically replay permanent validation/auth failures. A new track,
+# changed image, reconnect or an explicit manual refresh can try again.
+replace("\tprivate var inFlight = false", "\tprivate var blockedAfterFailure = false\n\tprivate var inFlight = false")
+replace("\t\tguard isRunning, isAuthenticated, isReady, !inFlight,", "\t\tguard isRunning, isAuthenticated, isReady, !inFlight, !blockedAfterFailure,")
+replace("\t\tcurrentPlaybackInfo = (id, title, artist, duration, currentTime, artworkURL)\n\t\tpublishIfNeeded()", """\t\tif let old = currentPlaybackInfo {
+\t\t\tif old.id != id || old.title != title || old.artist != artist || old.duration != duration || old.artworkURL != artworkURL {
+\t\t\t\tblockedAfterFailure = false
+\t\t\t}
+\t\t} else { blockedAfterFailure = false }
+\t\tcurrentPlaybackInfo = (id, title, artist, duration, currentTime, artworkURL)
+\t\tpublishIfNeeded()""")
+replace("\tprivate func invalidatePresenceConnection() {\n", "\tprivate func invalidatePresenceConnection() {\n\t\tblockedAfterFailure = false\n")
+replace("\tpublic func clearPlayback() {\n", "\tpublic func clearPlayback() {\n\t\tblockedAfterFailure = false\n")
+replace("\t\t\tDispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)\n\t\t}\n\t}\n\n\tpublic func clearPlayback()", """\t\t\tDispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+\t\t} else {
+\t\t\tlet current = currentPlaybackInfo
+\t\t\tlet changed = current?.id != lastId || current?.title != lastTitle ||
+\t\t\t\tcurrent?.artist != lastArtist || current?.artworkURL != lastArtwork
+\t\t\tif changed { lastTitle = \"\" } else { blockedAfterFailure = true }
+\t\t}
+\t}
+
+\tpublic func clearPlayback()""")
+replace("\tpublic func setArtistArtworkURL(_ url: URL?) {", """\tpublic func requestPresenceRefresh() {
+\t\tblockedAfterFailure = false
+\t\tlastSentAt = 0
+\t\tpublishIfNeeded()
+\t}
+
+\tpublic func setArtistArtworkURL(_ url: URL?) {""")
+replace("\t\tartistArtworkURL = url\n", "\t\tartistArtworkURL = url\n\t\tblockedAfterFailure = false\n")
+replace("\t\tdiagnosticImagesEnabled = enabled\n", "\t\tdiagnosticImagesEnabled = enabled\n\t\tblockedAfterFailure = false\n")
+replace("\t\tdiagnosticListening = enabled\n", "\t\tdiagnosticListening = enabled\n\t\tblockedAfterFailure = false\n")
 
 path.chmod(path.stat().st_mode | stat.S_IWUSR)
 path.write_text(marker + patch_hash + "\n" + source)

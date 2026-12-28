@@ -128,7 +128,9 @@ public struct NowPlayingView: View {
             }
             
             if let artworkURL = nowPlaying.artworkURL {
-                ArtworkView(url: artworkURL)
+                ArtworkView(url: artworkURL, title: nowPlaying.title, artist: nowPlaying.artist)
+            } else {
+                artworkFallback
             }
             
             SongInfoView(title: nowPlaying.title, artist: nowPlaying.artist, album: nowPlaying.album)
@@ -155,7 +157,7 @@ public struct NowPlayingView: View {
         .cornerRadius(20)
     }
     
-    private func ArtworkView(url: URL) -> some View {
+    private func ArtworkView(url: URL, title: String, artist: String) -> some View {
         AsyncImage(url: url) { phase in
             switch phase {
             case .success(let image):
@@ -164,15 +166,21 @@ public struct NowPlayingView: View {
                     .aspectRatio(contentMode: .fill)
                     .frame(height: 300)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-            default:
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(.secondary.opacity(0.1))
-                    .frame(height: 300)
-                    .overlay {
-                        ProgressView()
-                    }
+            case .failure:
+                AlternateArtworkView(title: title, artist: artist, originalURL: url)
+            case .empty:
+                artworkFallback.overlay { ProgressView() }
+            @unknown default:
+                artworkFallback
             }
         }
+    }
+
+    private var artworkFallback: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .fill(.secondary.opacity(0.1))
+            .frame(height: 300)
+            .overlay { Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.secondary) }
     }
     
     private func SongInfoView(title: String, artist: String, album: String?) -> some View {
@@ -182,9 +190,10 @@ public struct NowPlayingView: View {
                 .bold()
                 .lineLimit(1)
             
-            Text(artist)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 8) {
+                ArtistArtworkView(artist: artist)
+                Text(artist).foregroundStyle(.secondary).lineLimit(1)
+            }
             
             if let album = album {
                 Text(album)
@@ -214,5 +223,49 @@ public struct NowPlayingView: View {
         let minutes = Int(time) / 60
         let seconds = Int(time) % 60
         return String(format: "%02d:%02d", minutes, seconds)
+    }
+}
+
+// Resolve a catalog alternative only when the native image fails to load.
+private struct AlternateArtworkView: View {
+    let title: String
+    let artist: String
+    let originalURL: URL
+    @State private var alternative: URL?
+    var body: some View {
+        AsyncImage(url: alternative) { phase in
+            if case .success(let image) = phase {
+                image.resizable().aspectRatio(contentMode: .fill).frame(height: 300)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                RoundedRectangle(cornerRadius: 12).fill(.secondary.opacity(0.1)).frame(height: 300)
+                    .overlay { Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.secondary) }
+            }
+        }
+        .task(id: originalURL) {
+            let url = await ArtworkLookup.shared.url(title: title, artist: artist)
+            if url != originalURL { alternative = url }
+        }
+    }
+}
+
+private struct ArtistArtworkView: View {
+    let artist: String
+    @State private var url: URL?
+    var body: some View {
+        AsyncImage(url: url) { phase in
+            if case .success(let image) = phase {
+                image.resizable().scaledToFill().frame(width: 28, height: 28).clipShape(Circle())
+            } else {
+                Circle().fill(.secondary.opacity(0.15)).frame(width: 28, height: 28)
+                    .overlay { Image(systemName: "person.fill").font(.caption2).foregroundStyle(.secondary) }
+            }
+        }
+        .task(id: artist) {
+            url = nil
+            let result = await ArtworkLookup.shared.artistURL(name: artist)
+            guard !Task.isCancelled else { return }
+            url = result
+        }
     }
 }

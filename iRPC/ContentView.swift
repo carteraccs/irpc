@@ -17,6 +17,9 @@ struct ContentView: View {
     @State private var nowPlaying = NowPlayingData(id: "", title: "Loading...", artist: "")
     @State private var artworkLookupTask: Task<Void, Never>?
     @State private var artworkLookupKey = ""
+    @State private var artworkRetryAt: Date?
+    @State private var artistArtworkKey = ""
+    @State private var artistArtworkTask: Task<Void, Never>?
     @State private var resolvedArtworkURL: URL?
     @State private var lastPlayed: Song?
     @State private var isShowingLastPlayed = false
@@ -112,7 +115,7 @@ struct ContentView: View {
                 Section {
                     VStack(spacing: 8) {
                         HStack {
-                            Image("Discord")
+                            Image("DiscordLogo")
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                                 .frame(width: 24, height: 24)
@@ -175,8 +178,9 @@ struct ContentView: View {
                             nowPlaying: nowPlaying,
                             isPlaying: manager.isPlaying,
                             refreshPresence: {
-                                if manager.isPlaying { Task { await updateDiscordWithCurrentSong() } }
-                                else { discord.clearPlayback() }
+                                if manager.isPlaying {
+                                    Task { await updateDiscordWithCurrentSong(); discord.requestPresenceRefresh() }
+                                } else { discord.clearPlayback() }
                             }
                         )
                     } label: {
@@ -275,6 +279,18 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active && isAuthorized { Task { await updateNowPlaying() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("IRPCArtworkCacheCleared"))) { _ in
+            artworkLookupTask?.cancel()
+            artistArtworkTask?.cancel()
+            artistArtworkTask = nil
+            artistArtworkKey = ""
+            discord.setArtistArtworkURL(nil)
+            artworkLookupTask = nil
+            artworkLookupKey = ""
+            artworkRetryAt = nil
+            resolvedArtworkURL = nil
+            if manager.isPlaying { Task { await updatePlaybackTime() } }
         }
         .onReceive(discord.objectWillChange) { _ in
             // Published properties emit before mutation; read them on the next run loop.
@@ -489,20 +505,37 @@ struct ContentView: View {
     private func currentPlaybackWithArtwork() async throws -> NowPlayingData {
         let playback = try await manager.getCurrentPlayback()
         let key = playback.id + "|" + playback.title + "|" + playback.artist
+        if artistArtworkKey != playback.artist {
+            artistArtworkTask?.cancel()
+            artistArtworkKey = playback.artist
+            discord.setArtistArtworkURL(nil)
+            let artist = playback.artist
+            if !artist.isEmpty {
+                artistArtworkTask = Task { @MainActor in
+                    let url = await ArtworkLookup.shared.validatedArtistURL(name: artist)
+                    guard !Task.isCancelled, artistArtworkKey == artist else { return }
+                    discord.setArtistArtworkURL(url)
+                    if manager.isPlaying { await updatePlaybackTime() }
+                }
+            }
+        }
         if artworkLookupKey != key {
             artworkLookupTask?.cancel()
             artworkLookupKey = key
             resolvedArtworkURL = nil
             artworkLookupTask = nil
+            artworkRetryAt = nil
         }
-        if let native = playback.artworkURL {
-            resolvedArtworkURL = native
-        } else if artworkLookupTask == nil && resolvedArtworkURL == nil &&
+        if artworkLookupTask == nil && resolvedArtworkURL == nil && (artworkRetryAt == nil || artworkRetryAt! <= Date()) &&
                     !playback.title.isEmpty && !playback.artist.isEmpty {
             artworkLookupTask = Task { @MainActor in
-                let url = await ArtworkLookup.shared.url(title: playback.title, artist: playback.artist)
+                let url = await ArtworkLookup.shared.validatedURL(native: playback.artworkURL, title: playback.title, artist: playback.artist)
                 guard !Task.isCancelled, artworkLookupKey == key else { return }
                 resolvedArtworkURL = url
+                if url == nil {
+                    artworkRetryAt = Date().addingTimeInterval(120)
+                    artworkLookupTask = nil
+                }
                 if url != nil && manager.isPlaying {
                     await updatePlaybackTime()
                 }
@@ -517,14 +550,16 @@ struct ContentView: View {
 
     private func updateDiscordDirectly(with playback: NowPlayingData) {
         if let until = Diagnostics.shared.testUntil, until > Date() { return }
-        Diagnostics.shared.capture(title: playback.title, artist: playback.artist, duration: playback.duration, position: playback.playbackTime, hasArtwork: playback.artworkURL != nil)
+        let currentKey = playback.id + "|" + playback.title + "|" + playback.artist
+        let discordArtwork = currentKey == artworkLookupKey ? resolvedArtworkURL : nil
+        Diagnostics.shared.capture(title: playback.title, artist: playback.artist, duration: playback.duration, position: playback.playbackTime, hasArtwork: discordArtwork != nil)
         discord.updateCurrentPlayback(
             id: playback.id,
             title: playback.title,
             artist: playback.artist,
             duration: playback.duration,
             currentTime: playback.playbackTime,
-            artworkURL: playback.artworkURL
+            artworkURL: discordArtwork
         )
     }
 

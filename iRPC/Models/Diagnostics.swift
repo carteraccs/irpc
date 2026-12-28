@@ -20,6 +20,10 @@ final class Diagnostics: ObservableObject {
     @Published var entries: [Entry] = []
     @Published var verbosity: Level = .info
     @Published var lastSuccess: Date?
+    @Published var lastFailure: Date?
+    @Published var lastFailureDescription = "None recorded"
+    @Published var lastPresenceResult: (id: UUID, type: String, diagnosticID: String, success: Bool, message: String)?
+    @Published var retryAt: Date?
     @Published var lastLatency: Double?
     @Published var artworkLatency: Double?
     @Published var failures = 0
@@ -39,7 +43,7 @@ final class Diagnostics: ObservableObject {
     func log(_ level: Level, _ message: String) {
         guard level.rawValue >= verbosity.rawValue else { return }
         // Only fixed application messages are recorded; SDK error text and credentials are never stored.
-        entries.append(Entry(level: level, message: message))
+        entries.append(Entry(level: level, message: IRPCRedaction.sanitize(message)))
         if entries.count > 500 { entries.removeFirst(entries.count - 500) }
     }
     private func consume(_ info: [AnyHashable: Any]) {
@@ -47,28 +51,56 @@ final class Diagnostics: ObservableObject {
         switch event {
         case "status":
             sdkStatus = info["status"] as? String ?? "Unknown"
-            log(.info, "Discord connection: \(sdkStatus)")
+            let error = info["error"] as? Int ?? 0
+            let detail = info["detail"] as? Int ?? 0
+            log(error == 0 ? .info : .warning, "Discord connection: \(sdkStatus), error \(error), detail \(detail)")
+        case "sdkLog":
+            let severity = info["severity"] as? String ?? "WARN"
+            let message = info["message"] as? String ?? "SDK event"
+            log(severity == "ERROR" ? .error : .warning, "Discord SDK: \(message)")
         case "presence":
             let success = info["success"] as? Bool ?? false
             lastLatency = info["latency"] as? Double
-            if success { lastSuccess = Date(); log(.info, "Presence update accepted") }
-            else { failures += 1; log(.warning, "Presence request failed (HTTP \(info["status"] as? Int ?? 0))") }
-        case "retry": retries += 1; log(.warning, "Presence retry scheduled")
+            let type = info["activityType"] as? String ?? "Unknown"
+            let nativeType = info["nativeType"] as? Int ?? -1
+            let categories = ["None", "Network", "HTTP", "Client not ready", "Disabled", "Client destroyed", "Validation", "Aborted", "Authorization", "RPC"]
+            let category = categories.indices.contains(nativeType) ? categories[nativeType] : "Unknown"
+            let code = info["code"] as? Int ?? 0
+            let status = info["status"] as? Int ?? 0
+            let description = IRPCRedaction.sanitize(info["description"] as? String ?? "")
+            let retryable = info["retryable"] as? Bool ?? false
+            let http = status == 0 ? "no HTTP status" : "HTTP \(status)"
+            let message = "\(type): \(http), \(category) (type \(nativeType)), code \(code), retryable \(retryable). \(description)"
+            retryAt = nil
+            lastPresenceResult = (UUID(), type, info["diagnosticID"] as? String ?? "", success, message)
+            if success { lastSuccess = Date(); retryAt = nil; log(.info, "Presence accepted: \(type)") }
+            else { lastFailure = Date(); lastFailureDescription = message; failures += 1; log(.error, "Presence failed: \(message)") }
+        case "retry":
+            retries += 1
+            let delay = info["delay"] as? Double ?? 0
+            retryAt = Date().addingTimeInterval(delay)
+            log(.warning, "Retry scheduled in \(String(format: "%.1f", delay)) seconds")
         default: break
         }
     }
-    func recordArtwork(status: Int?, latency: Double) {
+    func recordArtwork(status: Int?, latency: Double, success: Bool? = nil) {
         artworkLatency = latency
-        if let status = status, status == 200 { log(.debug, "Artwork search completed") }
-        else { failures += 1; log(.warning, "Artwork search failed (HTTP \(status ?? 0))") }
+        let succeeded = success ?? (status == 200)
+        if succeeded { log(.debug, "Artwork request completed") }
+        else { failures += 1; log(.warning, "Artwork request failed (HTTP \(status ?? 0))") }
     }
-    func capture(title: String, artist: String, duration: Double, position: Double, hasArtwork: Bool) {
+    func capture(title: String, artist: String, duration: Double, position: Double, hasArtwork: Bool, activityType: String = "Playing") {
         let safeDuration = duration.isFinite ? max(0, duration) : 0
         let safePosition = position.isFinite ? max(0, position) : 0
-        let object: [String: Any] = ["type": "listening", "name": "Apple Music", "details": "[redacted]", "state": "[redacted]", "duration_seconds": safeDuration, "position_seconds": safePosition, "artwork": hasArtwork ? "[URL redacted]" : "none"]
+        let object: [String: Any] = ["type": activityType, "name": "Apple Music", "details": "[redacted]", "state": "[redacted]", "duration_seconds": safeDuration, "position_seconds": safePosition, "artwork": hasArtwork ? "[URL redacted]" : "none"]
         if let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), let text = String(data: data, encoding: .utf8) { payload = text }
     }
     func clear() { entries.removeAll(); failures = 0; retries = 0 }
+    func logText(filteredBy query: String = "") -> String {
+        let formatter = ISO8601DateFormatter()
+        return entries.filter { query.isEmpty || $0.message.localizedCaseInsensitiveContains(query) || $0.level.label.localizedCaseInsensitiveContains(query) }
+            .map { "\(formatter.string(from: $0.date)) [\($0.level.label)] \($0.message)" }.joined(separator: "\n")
+    }
     private static func processCPUSeconds() -> Double {
         var usage = rusage()
         guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
@@ -87,7 +119,9 @@ final class Diagnostics: ObservableObject {
         return result == KERN_SUCCESS ? Double(info.resident_size) / 1_048_576 : 0
     }
     func report(authenticated: Bool, ready: Bool, playing: Bool) -> String {
-        let lines = entries.map { "\(ISO8601DateFormatter().string(from: $0.date)) [\($0.level.label)] \($0.message)" }.joined(separator: "\n")
-        return "iRPC diagnostic report\nAuthenticated: \(authenticated)\nReady: \(ready)\nPlaying: \(playing)\nSDK status: \(sdkStatus)\nMemory: \(String(format: "%.1f", memoryMB)) MB\nFailures: \(failures), retries: \(retries)\nSanitized presence preview:\n\(payload)\n\n\(lines)"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
+        let result = "iRPC diagnostic report\nApp: \(version) (\(build))\niOS: \(UIDevice.current.systemVersion)\nDiscord SDK: bundled 1.0.0, wrapper 425e949\nRequested scopes: SDK default presence scopes; granted scopes unavailable\nAuthenticated: \(authenticated)\nReady: \(ready)\nPlaying: \(playing)\nSDK status: \(sdkStatus)\nLast success: \(lastSuccess?.ISO8601Format() ?? "none")\nLast failure: \(lastFailure?.ISO8601Format() ?? "none") \(lastFailureDescription)\nLast presence duration: \(lastLatency.map { String(format: "%.3f s", $0) } ?? "unavailable")\nScheduled retry: \(retryAt?.ISO8601Format() ?? "none")\nMemory: \(String(format: "%.1f", memoryMB)) MB\nFailures: \(failures), retries: \(retries)\nSanitized activity:\n\(payload)\n\n\(logText())"
+        return result
     }
 }
