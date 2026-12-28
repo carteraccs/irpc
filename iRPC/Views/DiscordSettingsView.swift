@@ -9,11 +9,16 @@ import Foundation
 import SwiftUI
 import DiscordSocialKit
 import Combine
+import NowPlayingKit
+import UIKit
 
 public struct DiscordSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     let discord: DiscordManager
     @Binding var isAuthenticating: Bool
+    let nowPlaying: NowPlayingData
+    let isPlaying: Bool
+    let refreshPresence: () -> Void
     
     @StateObject private var viewModel: DiscordSettingsViewModel
     
@@ -33,7 +38,10 @@ public struct DiscordSettingsView: View {
         discord.isAuthenticated && viewModel.isUserDataLoaded
     }
     
-    public init(discord: DiscordManager, isAuthenticating: Binding<Bool>) {
+    public init(discord: DiscordManager, isAuthenticating: Binding<Bool>, nowPlaying: NowPlayingData, isPlaying: Bool, refreshPresence: @escaping () -> Void) {
+        self.nowPlaying = nowPlaying
+        self.isPlaying = isPlaying
+        self.refreshPresence = refreshPresence
         self.discord = discord
         self._isAuthenticating = isAuthenticating
         self._viewModel = StateObject(wrappedValue: DiscordSettingsViewModel(
@@ -59,6 +67,12 @@ public struct DiscordSettingsView: View {
                 }
             } header: {
                 Text("Account")
+            }
+
+            Section {
+                NavigationLink("Diagnostics") {
+                    DiagnosticsView(discord: discord, nowPlaying: nowPlaying, isPlaying: isPlaying, refreshPresence: refreshPresence)
+                }
             }
 
             // Only show reconnect button when fully authenticated with user data

@@ -30,12 +30,14 @@ struct ContentView: View {
     @State private var lastUpdateTime: TimeInterval = 0
     private let updateInterval: TimeInterval = 1
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isMusicCurrentlyPlaying = false
     @State private var toggleRefreshTrigger = UUID()
     @State private var playbackSubscription: AnyCancellable?
     @State private var onAppearExecuted = false
     @State private var connectionCheckTimer: AnyCancellable?
     @State private var forceConnectionRefresh = UUID()
+    @State private var playbackRevision = 0
 
     // Direct state tracking to force UI updates
     @State private var isDiscordAuthenticated = false
@@ -169,7 +171,13 @@ struct ContentView: View {
                     NavigationLink {
                         DiscordSettingsView(
                             discord: discord,
-                            isAuthenticating: $isAuthenticating
+                            isAuthenticating: $isAuthenticating,
+                            nowPlaying: nowPlaying,
+                            isPlaying: manager.isPlaying,
+                            refreshPresence: {
+                                if manager.isPlaying { Task { await updateDiscordWithCurrentSong() } }
+                                else { discord.clearPlayback() }
+                            }
                         )
                     } label: {
                         Label("Discord Settings", systemImage: "gear")
@@ -178,6 +186,8 @@ struct ContentView: View {
             }
         }
         .onChange(of: manager.isPlaying) { _, newValue in
+            playbackRevision += 1
+            Diagnostics.shared.log(.info, newValue ? "Playback started" : "Playback stopped")
             print("🎵 Music playing state changed: \(newValue)")
             DispatchQueue.main.async {
                 withAnimation(.easeInOut(duration: 0.3)) {
@@ -210,6 +220,7 @@ struct ContentView: View {
             }
         }
         .task(priority: .high) {
+            _ = Diagnostics.shared
             isLoading = true
             await MainActor.run {
                 discord.setModelContext(modelContext)
@@ -228,17 +239,17 @@ struct ContentView: View {
                 print("🎵 Music access authorized")
                 await updateNowPlaying(forceRefresh: true)
             }
-            isLoading = false
         }
         .onReceive(SystemMusicPlayer.shared.queue.objectWillChange) { _ in
             guard isAuthorized else { return }
+            playbackRevision += 1
             Task { @MainActor in
                 await Task.yield()
                 await updatePlaybackTime()
             }
         }
         .onReceive(timer) { _ in
-            guard isAuthorized else { return }
+            guard isAuthorized && scenePhase == .active else { return }
             Task {
                 await updatePlaybackTime()
             }
@@ -257,13 +268,23 @@ struct ContentView: View {
                     }
 
                     setupMusicStatusObservers()
-                    setupConnectionMonitoring()
+                    updateTrackedDiscordState()
                 }
             }
             handleMusicPlaybackStateChange()
         }
-        .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in
-            updateTrackedDiscordState()
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && isAuthorized { Task { await updateNowPlaying() } }
+        }
+        .onReceive(discord.objectWillChange) { _ in
+            // Published properties emit before mutation; read them on the next run loop.
+            DispatchQueue.main.async { updateTrackedDiscordState() }
+        }
+        .onChange(of: discord.isReady) { _, ready in
+            if ready { isAuthenticating = false }
+            if ready && userEnabledRPC && manager.isPlaying {
+                Task { await updateDiscordWithCurrentSong() }
+            }
         }
     }
     
@@ -280,29 +301,6 @@ struct ContentView: View {
             }
 
         print("🎧 Music status observers setup complete")
-    }
-
-    private func setupConnectionMonitoring() {
-        // Cancel any existing timer
-        connectionCheckTimer?.cancel()
-        
-        connectionCheckTimer = Timer.publish(every: 0.5, on: .main, in: .common)
-            .autoconnect()
-            .sink { _ in
-                // Always force refresh the connection state to ensure UI stays in sync
-                self.updateTrackedDiscordState()
-                
-                let shouldShow = self.shouldShowRPCToggle
-                if self.showRPCToggle != shouldShow {
-                    DispatchQueue.main.async {
-                        withAnimation(.easeInOut(duration: 0.3)) {
-                            self.showRPCToggle = shouldShow
-                        }
-                    }
-                }
-            }
-            
-        print("🔌 Discord connection monitoring started")
     }
 
     private func updateTrackedDiscordState() {
@@ -413,11 +411,13 @@ struct ContentView: View {
             return
         }
         
+        let revision = playbackRevision
         // Check if music is playing first
         if !manager.isPlaying {
             // Not playing, so attempt to show the last played song
             do {
                 let recentSongs = try await MHistory.recentlyPlayedSongs(limit: 1)
+                guard revision == playbackRevision && !manager.isPlaying else { return }
                 if let lastSong = recentSongs.first {
                     await MainActor.run {
                         print("🎵 No active playback, showing last played: \(lastSong.title)")
@@ -437,15 +437,7 @@ struct ContentView: View {
                         
                         // Only update Discord presence if specifically enabled
                         if userEnabledRPC && discord.isAuthenticated && discord.isReady {
-                            // Add a small delay to ensure Discord is ready
-                            if forceRefresh {
-                                Task {
-                                    try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
-                                    discord.clearPlayback()
-                                }
-                            } else {
-                                discord.clearPlayback()
-                            }
+                            discord.clearPlayback()
                         }
                     }
                 } else {
@@ -453,6 +445,7 @@ struct ContentView: View {
                 }
             } catch {
                 print("⚠️ Failed to get recently played: \(error.localizedDescription)")
+                guard revision == playbackRevision && !manager.isPlaying else { return }
                 await showNoSongPlaying()
             }
             return
@@ -461,6 +454,7 @@ struct ContentView: View {
         // Music is actively playing, get current playback
         do {
             let newPlayback = try await currentPlaybackWithArtwork()
+            guard revision == playbackRevision && manager.isPlaying else { return }
             await MainActor.run {
                 isShowingLastPlayed = false
                 nowPlaying = newPlayback
@@ -476,7 +470,7 @@ struct ContentView: View {
             }
         } catch {
             print("⚠️ Error getting now playing: \(error.localizedDescription)")
-            await showNoSongPlaying()
+            // Keep the last known state during a transient playback read failure.
         }
     }
     
@@ -509,6 +503,9 @@ struct ContentView: View {
                 let url = await ArtworkLookup.shared.url(title: playback.title, artist: playback.artist)
                 guard !Task.isCancelled, artworkLookupKey == key else { return }
                 resolvedArtworkURL = url
+                if url != nil && manager.isPlaying {
+                    await updatePlaybackTime()
+                }
             }
         }
         return NowPlayingData(
@@ -519,6 +516,8 @@ struct ContentView: View {
     }
 
     private func updateDiscordDirectly(with playback: NowPlayingData) {
+        if let until = Diagnostics.shared.testUntil, until > Date() { return }
+        Diagnostics.shared.capture(title: playback.title, artist: playback.artist, duration: playback.duration, position: playback.playbackTime, hasArtwork: playback.artworkURL != nil)
         discord.updateCurrentPlayback(
             id: playback.id,
             title: playback.title,
@@ -531,8 +530,10 @@ struct ContentView: View {
 
     private func updatePlaybackTime() async {
         guard manager.isPlaying else { return }
+        let revision = playbackRevision
         do {
             let current = try await currentPlaybackWithArtwork()
+            guard revision == playbackRevision && manager.isPlaying else { return }
             await MainActor.run {
                 nowPlaying = current
 
@@ -551,7 +552,9 @@ struct ContentView: View {
                 return
             }
 
+            let revision = playbackRevision
             let current = try await currentPlaybackWithArtwork()
+            guard revision == playbackRevision else { return }
             await MainActor.run {
                 guard userEnabledRPC && discord.isReady && manager.isPlaying else { return }
                 print("🎮 Updating Discord with: \(current.title)")
@@ -570,16 +573,15 @@ struct ContentView: View {
             if manager.isPlaying {
                 Task { await updateDiscordWithCurrentSong() }
             }
-            BackgroundController.shared.start()
         } else {
             discord.stopPresenceUpdates()
-            BackgroundController.shared.stop()
         }
     }
 
     private func requestAuthorization() async {
         let status = await manager.authorize()
         isAuthorized = status == .authorized
+        Diagnostics.shared.log(isAuthorized ? .info : .warning, isAuthorized ? "Music access authorized" : "Music access unavailable")
     }
 
     private func checkExistingToken() async -> Bool {
@@ -590,7 +592,7 @@ struct ContentView: View {
 
         do {
             if let token = try modelContext.fetch(descriptor).first {
-                print("🔍 Found existing token with ID: \(token.tokenId)")
+                _ = token
                 return true
             }
             print("ℹ️ No existing token found")

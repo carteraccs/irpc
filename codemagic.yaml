@@ -10,12 +10,10 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          PACKAGE_DIR="$CM_BUILD_DIR/build/SourcePackages"
-          xcodebuild -resolvePackageDependencies -project iRPC.xcodeproj -scheme iRPC -clonedSourcePackagesDirPath "$PACKAGE_DIR"
-          SDK_SOURCE="$(find "$PACKAGE_DIR/checkouts" -path '*/Sources/DiscordSocialKit/DiscordSocialKit.swift' -print -quit)"
-          test -n "$SDK_SOURCE"
-          python3 scripts/patch-discord-sdk.py "$SDK_SOURCE"
-          xcodebuild -clonedSourcePackagesDirPath "$PACKAGE_DIR" -disableAutomaticPackageResolution -skipPackageUpdates -project iRPC.xcodeproj -scheme iRPC -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          python3 -m unittest discover -s tests -v
+          swiftc scripts/PresencePolicy.swift tests/main.swift -o /tmp/irpc-policy-tests
+          /tmp/irpc-policy-tests
+          IRPC_PACKAGE_DIR="$CM_BUILD_DIR/build/SourcePackages" IRPC_DERIVED_DATA="$CM_BUILD_DIR/build/DerivedData" scripts/build-ios.sh CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
       - name: Package unsigned IPA
         script: |
           set -euo pipefail

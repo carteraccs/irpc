@@ -94,36 +94,12 @@ public class DiscordSettingsViewModel: ObservableObject {
         cancelObservation()
         
         print("📱 ViewModel: Started observing auth changes")
-        refreshSubscription = Timer.publish(every: authCheckInterval, on: .main, in: .common)
-            .autoconnect()
+        refreshSubscription = discord.objectWillChange
+            .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                Task { @MainActor [self] in
-                    guard let self = self else { return }
-                    
-                    let usernameChanged = self.lastUsername != self.discord.username
-                    if usernameChanged {
-                        print("📱 ViewModel: Username changed from \(self.lastUsername ?? "nil") to \(self.discord.username ?? "nil")")
-                        self.lastUsername = self.discord.username
-                    }
-                    
-                    // Check if user data has been loaded
-                    let wasLoaded = self.isUserDataLoaded
-                    self.updateUserDataLoadedState()
-                    
-                    if !wasLoaded && self.isUserDataLoaded {
-                        print("📱 ViewModel: User data now loaded")
-                        self.completeAuthentication()
-                        return
-                    }
-                    
-                    // Continue refreshing if needed
-                    if !self.discord.isAuthenticated && self.isAuthenticating.wrappedValue {
-                        self.refreshView()
-                    } else if self.discord.isAuthenticated && !self.isUserDataLoaded {
-                        print("📱 ViewModel: Authenticated but still waiting for user data")
-                        self.refreshView()
-                    }
-                }
+                guard let self = self else { return }
+                self.updateUserDataLoadedState()
+                if self.isUserDataLoaded { self.completeAuthentication() }
             }
     }
     

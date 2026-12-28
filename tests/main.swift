@@ -1,0 +1,24 @@
+import Foundation
+
+func expect(_ value: @autoclosure () -> Bool, _ message: String) {
+    if !value() { fatalError(message) }
+}
+// Immediate first update; unchanged playback is deduplicated until refresh.
+expect(IRPCPresencePolicy.shouldSend(lastSentAt: 0, now: 1, changed: true, previousPosition: 0, position: 0), "first presence")
+expect(!IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 11, changed: true, previousPosition: 0, position: 1), "minimum interval")
+expect(!IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 15, changed: false, previousPosition: 0, position: 5), "deduplicate")
+expect(IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 15, changed: true, previousPosition: 0, position: 5), "track change")
+expect(IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 15, changed: false, previousPosition: 0, position: 20), "seek")
+expect(IRPCPresencePolicy.shouldSend(lastSentAt: 10, now: 40, changed: false, previousPosition: 0, position: 30), "refresh")
+expect(IRPCPresencePolicy.retryDelay(attempt: 1, retryAfter: 0, jitter: 0) == 2, "initial retry")
+expect(IRPCPresencePolicy.retryDelay(attempt: 3, retryAfter: 40, jitter: 0) == 40, "server retry-after")
+expect(IRPCPresencePolicy.retryDelay(attempt: 50, retryAfter: 0, jitter: 1) == 257, "bounded exponential with jitter")
+expect(IRPCPresencePolicy.retryDelay(attempt: 1, retryAfter: .nan, jitter: 0) == 2, "invalid retry-after")
+expect(IRPCPresencePolicy.shouldRetryPresence(retryable: true, running: true, hasPlayback: true), "retry transient error")
+expect(!IRPCPresencePolicy.shouldRetryPresence(retryable: false, running: true, hasPlayback: true), "do not retry permanent error")
+expect(!IRPCPresencePolicy.shouldRetryPresence(retryable: true, running: true, hasPlayback: false), "do not retry cleared playback")
+expect(IRPCPresencePolicy.shouldReconnect(pending: false, authorizing: false, sdkManaged: false, hasToken: true), "reconnect terminal disconnect")
+expect(!IRPCPresencePolicy.shouldReconnect(pending: true, authorizing: false, sdkManaged: false, hasToken: true), "coalesce reconnect")
+expect(!IRPCPresencePolicy.shouldReconnect(pending: false, authorizing: false, sdkManaged: true, hasToken: true), "respect SDK reconnect and rate limit")
+expect(!IRPCPresencePolicy.shouldReconnect(pending: false, authorizing: false, sdkManaged: false, hasToken: false), "no stored session")
+print("Presence policy tests passed")
